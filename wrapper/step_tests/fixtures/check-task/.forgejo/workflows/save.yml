@@ -54,7 +54,6 @@ jobs:
       workflow_sha: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
       prefix: c1-
       run: ${{ inputs.run }}
-      images: '{"c1-solution": "ghcr.io/uniconhq/primitive-exec@sha256:0000000000000000000000000000000000000000000000000000000000000000", "c1-compare": "ghcr.io/uniconhq/primitive-exec@sha256:0000000000000000000000000000000000000000000000000000000000000000"}'
       code: '{"task": "/checks/good/"}'
       language: '"python"'
       input: '{"task": ["/1.in"]}'

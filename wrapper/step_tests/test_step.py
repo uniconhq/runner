@@ -109,7 +109,6 @@ def prepared(
     case: str = "classic-workflow",
     file: str = "main.yml",
     runs: list[str] | None = None,
-    early: list[str] | None = None,
     needs: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run `prepare` as the job `job` of `case`'s `file` given `inputs`, in
@@ -123,7 +122,7 @@ def prepared(
     for name in list(os.environ):
         if name.startswith(unicon_step.PORT):
             monkeypatch.delenv(name)
-    run = {"runs": runs or [RUN], "early": early if early is not None else [RUN]}
+    run = {"runs": runs or [RUN]}
     for name, value in variables(job, inputs, case, file, needs).items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("RUN", json.dumps(run))
@@ -256,7 +255,7 @@ def test_a_manifest_is_read_as_forge_reads_it(
 def test_no_named_files_reach_the_primitive_as_none(work: Path) -> None:
     step = unicon_step.Step(
         {
-            "RUN": json.dumps({"runs": [RUN], "early": [RUN]}),
+            "RUN": json.dumps({"runs": [RUN]}),
             "MINUTES": "5",
             "CHECKOUT_SECONDS": "240",
             "TYPES": json.dumps({"files": "named_files"}),
@@ -306,20 +305,14 @@ def test_the_four_outcomes_reach_compare_only_when_solution_accepted(
     assert "outputs" not in found
 
 
-def test_the_early_runs_go_first_each_with_its_own_files(
+def test_the_runs_go_in_the_tasks_order_each_with_its_own_files(
     work: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    inputs = three_runs()
+    found = prepared(monkeypatch, "solution", three_runs(), runs=THREE)
 
-    found = prepared(monkeypatch, "solution", inputs, runs=THREE, early=["r3"])
-
-    assert runs_of(found) == ["r3", "r1", "r2"]
+    assert runs_of(found) == THREE
     stdin = [each["inputs"]["stdin"] for each in found["inputs"]["batch"]]
-    assert stdin == [{"file": f"in/task/{n}.in"} for n in (3, 1, 2)]
-    assert (
-        runs_of(prepared(monkeypatch, "solution", inputs, runs=THREE, early=[]))
-        == THREE
-    )
+    assert stdin == [{"file": f"in/task/{n}.in"} for n in (1, 2, 3)]
 
 
 def test_a_run_an_earlier_step_stopped_is_left_out(
@@ -328,7 +321,7 @@ def test_a_run_an_earlier_step_stopped_is_left_out(
     inputs = three_runs()
     solved("solution", {"r1": "accepted", "r3": "runtime_error", "r2": "accepted"})
 
-    found = prepared(monkeypatch, "compare", inputs, runs=THREE, early=["r1", "r3"])
+    found = prepared(monkeypatch, "compare", inputs, runs=THREE)
 
     assert runs_of(found) == ["r1", "r2"]
     later = found["inputs"]["batch"][1]["inputs"]["files"]["files"]
@@ -399,9 +392,7 @@ def test_a_run_whose_part_the_submission_did_not_give_is_left_out(
         }
     )
 
-    found = prepared(
-        monkeypatch, "solution", inputs, runs=["part-1", "part-2"], early=[]
-    )
+    found = prepared(monkeypatch, "solution", inputs, runs=["part-1", "part-2"])
 
     (only,) = found["inputs"]["batch"]
     assert only["run"] == "part-1"

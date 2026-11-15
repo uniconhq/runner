@@ -13,7 +13,7 @@ files its ports name, into `step/in/task`, `step/in/submission` and
   text, read as the port's type, or a pointer to a file, an entrant's
   input, an earlier step's output or a value per run. It writes
   `step/inputs.json` naming each file where it is: for a step done per
-  run, a batch, the early runs first. A step is done per run when a port
+  run, a batch, in the task's order. A step is done per run when a port
   takes a value per run, or reads a step done per run. It leaves out the
   runs the submission gave no part for and those an earlier step stopped,
   and tells the primitive step its time limit, or to skip when no run is
@@ -286,14 +286,8 @@ class Step:
         return False
 
     def runs(self) -> list[tuple[int, str]]:
-        """Each run with its place among the runs, in the order the
-        primitive does them: the early ones first (#649)."""
-        runs: list[str] = self.run["runs"]
-        early = set(self.run["early"])
-        ordered = [(index, run) for index, run in enumerate(runs) if run in early]
-        return ordered + [
-            (index, run) for index, run in enumerate(runs) if run not in early
-        ]
+        """Each run with its place among the runs, in the task's order."""
+        return list(enumerate(self.run["runs"]))
 
     def item(self, index: int | None, run: str | None) -> dict[str, Any]:
         """The step's inputs for the run at `index`, none for a step done

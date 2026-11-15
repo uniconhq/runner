@@ -69,7 +69,7 @@ def test_prepare_and_seal_run_in_the_image_as_its_user(
         "&& mkdir step/out && ln -s /etc step/out/etc; unicon-step seal; echo $?"
     )
     given = variables("solution", GRADE) | {
-        "RUN": json.dumps({"runs": [RUN], "early": [RUN]}),
+        "RUN": json.dumps({"runs": [RUN]}),
         "MINUTES": "5",
         "CHECKOUT_SECONDS": "240",
         "GITHUB_OUTPUT": "/w/output",

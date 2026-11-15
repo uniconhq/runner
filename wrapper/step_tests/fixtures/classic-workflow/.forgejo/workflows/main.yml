@@ -10,9 +10,6 @@
       run:
         type: string
         required: true
-      images:
-        type: string
-        required: true
       environment:
         type: string
         default: 'null'
@@ -125,7 +122,7 @@ jobs:
         PORT_memory_limit: ${{ inputs.memory_limit }}
         PORT_environment: ${{ inputs.environment }}
     - name: unicon/exec@v4
-      uses: docker://${{ fromJSON(inputs.images)[format('{0}solution', inputs.prefix)] }}
+      uses: docker://ghcr.io/uniconhq/exec@sha256:1111111111111111111111111111111111111111111111111111111111111111
       if: steps.prep.outputs.skip != 'true'
       continue-on-error: true
       env:
@@ -212,7 +209,7 @@ jobs:
         PORT_files/answer: ${{ inputs.answer }}
         PORT_environment: ${{ inputs.environment }}
     - name: unicon/exec@v4
-      uses: docker://${{ fromJSON(inputs.images)[format('{0}compare', inputs.prefix)] }}
+      uses: docker://ghcr.io/uniconhq/exec@sha256:1111111111111111111111111111111111111111111111111111111111111111
       if: steps.prep.outputs.skip != 'true'
       continue-on-error: true
       env:

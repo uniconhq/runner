@@ -10,7 +10,6 @@ jobs:
       workflow_sha: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
       prefix: ''
       run: ${{ inputs.run }}
-      images: '{"solution": "ghcr.io/uniconhq/primitive-exec@sha256:0000000000000000000000000000000000000000000000000000000000000000", "compare": "ghcr.io/uniconhq/primitive-exec@sha256:0000000000000000000000000000000000000000000000000000000000000000"}'
       code: '{"entrant": "code"}'
       language: '{"entrant": "language"}'
       input: '{"task": ["/1.in"]}'

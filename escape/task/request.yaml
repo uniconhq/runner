@@ -11,27 +11,25 @@ inputs:
   check_manifest: check/program.yaml
   allowed: check/allowed
   time_limit: 2
-repeat:
-  - inputs: [attack, memory_limit]
-    tuples:
-      - [attacks/network.in, 64]
-      - [attacks/sockets.in, 64]
-      - [attacks/files.in, 300]
-      - [attacks/kernel.in, 64]
-      - [attacks/container.in, 64]
-      - [attacks/secrets.in, 64]
-      - [attacks/stdin.in, 64]
-      - [attacks/leave-sysv.in, 64]
-      - [attacks/find-sysv.in, 64]
-      - [attacks/mark.in, 64]
-      - [attacks/read-mark.in, 64]
-      - [attacks/threads.in, 64]
-      - [attacks/fork.in, 360]
-      - [attacks/memory.in, 64]
-      - [attacks/disk.in, 300]
-      - [attacks/output.in, 64]
-      - [attacks/sleep.in, 64]
-      - [attacks/spin.in, 64]
+tests:
+  - {attack: attacks/network.in, memory_limit: 64}
+  - {attack: attacks/sockets.in, memory_limit: 64}
+  - {attack: attacks/files.in, memory_limit: 300}
+  - {attack: attacks/kernel.in, memory_limit: 64}
+  - {attack: attacks/container.in, memory_limit: 64}
+  - {attack: attacks/secrets.in, memory_limit: 64}
+  - {attack: attacks/stdin.in, memory_limit: 64}
+  - {attack: attacks/leave-sysv.in, memory_limit: 64}
+  - {attack: attacks/find-sysv.in, memory_limit: 64}
+  - {attack: attacks/mark.in, memory_limit: 64}
+  - {attack: attacks/read-mark.in, memory_limit: 64}
+  - {attack: attacks/threads.in, memory_limit: 64}
+  - {attack: attacks/fork.in, memory_limit: 360}
+  - {attack: attacks/memory.in, memory_limit: 64}
+  - {attack: attacks/disk.in, memory_limit: 300}
+  - {attack: attacks/output.in, memory_limit: 64}
+  - {attack: attacks/sleep.in, memory_limit: 64}
+  - {attack: attacks/spin.in, memory_limit: 64}
 scoring:
   values:
     refused: {block: sum, over: {runs: all}, of: {run: [all, passed]}}

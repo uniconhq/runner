@@ -10,9 +10,6 @@
       run:
         type: string
         required: true
-      images:
-        type: string
-        required: true
       environment:
         type: string
         default: 'null'
@@ -36,7 +33,6 @@ jobs:
       workflow_sha: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
       prefix: ${{ inputs.prefix }}box.
       run: ${{ inputs.run }}
-      images: ${{ inputs.images }}
       environment: ${{ inputs.environment }}
       source: ${{ inputs.code }}
       'n': '"3"'
@@ -106,7 +102,7 @@ jobs:
         PORT_stdin: ${{ needs.box.outputs.result }}
         PORT_environment: ${{ inputs.environment }}
     - name: unicon/exec@v4
-      uses: docker://${{ fromJSON(inputs.images)[format('{0}count', inputs.prefix)] }}
+      uses: docker://ghcr.io/uniconhq/exec@sha256:1111111111111111111111111111111111111111111111111111111111111111
       if: steps.prep.outputs.skip != 'true'
       continue-on-error: true
       env:
