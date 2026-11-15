@@ -11,7 +11,7 @@ inputs:
   check_manifest: check/program.yaml
   allowed: check/allowed
   time_limit: 2
-tests:
+runs:
   - {attack: attacks/network.in, memory_limit: 64}
   - {attack: attacks/sockets.in, memory_limit: 64}
   - {attack: attacks/files.in, memory_limit: 300}

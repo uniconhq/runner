@@ -39,7 +39,7 @@ def check() -> ModuleType:
 
 def attacks() -> list[str]:
     task = YAML(typ="safe").load((TASK / "request.yaml").read_text())
-    return [Path(test["attack"]).stem for test in task["tests"]]
+    return [Path(run["attack"]).stem for run in task["runs"]]
 
 
 def test_every_attack_is_one_of_escape_cs_with_an_input_and_a_verdict() -> None:

@@ -35,7 +35,7 @@
       ]
     },
     "parts": {
-      "description": "An entrant input given in parts: one entry per part given, keyed by its number from 1, so a label never shows a file's name. A part left out is not given, and every run of a test naming it is skipped.",
+      "description": "An entrant input given in parts: one entry per part given, keyed by its number from 1, so a label never shows a file's name. A part left out is not given, and every run naming it is skipped.",
       "type": "object",
       "required": ["parts"],
       "additionalProperties": false,
