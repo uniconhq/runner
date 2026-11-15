@@ -91,10 +91,7 @@ jobs:
       - run: uv run pytest -m "not image"
 
       # Built once; the image tests run this image and the next job pushes it.
-      # It builds on the primitive-base the runner release at runner-ref pushed.
-      - run: docker build --build-arg "BASE_IMAGE=$BASE_IMAGE" -t "$NAME:release" .
-        env:
-          BASE_IMAGE: ghcr.io/uniconhq/primitive-base:${{ inputs.runner-ref }}
+      - run: docker build -t "$NAME:release" .
 
       - run: uv run pytest -m image
         env:

@@ -27,18 +27,9 @@ SCHEMAS = REPO_ROOT / "schemas"
 EXAMPLES = REPO_ROOT / "examples"
 
 SCHEMA_VERSION = 6
-"""The version the plan, result, submission and primitive contracts are at."""
-
-# The job is spoken by the step wrapper (wrapper/unicon_step.py) and has a
-# version of its own, the wrapper's.
-sys.path.insert(0, str(REPO_ROOT / "wrapper"))
-from unicon_step import JOB_VERSION  # noqa: E402
-
-OWN_VERSIONS = {"job": JOB_VERSION}
+"""The version the result, submission and primitive contracts are at."""
 
 CONTRACTS: dict[str, list[tuple[str, str | None]]] = {
-    "plan": [("plan-v6.json", "plan_v6")],
-    "job": [("job.json", None), ("job-once.json", None)],
     "result": [("result-v6.json", "result_v6")],
     "submission": [("submission-v6.json", None)],
     "primitive": [
@@ -117,16 +108,15 @@ def _branch_mismatch(
 
 
 def _version_pinned(name: str, schema: Any) -> list[str]:
-    """Every contract file accepts the schema_version its reader speaks:
-    SCHEMA_VERSION, but for the job, which the step wrapper reads.
+    """Every contract file accepts the schema_version its reader speaks,
+    SCHEMA_VERSION.
     """
     declared = _schema_versions(schema, schema)
-    speaks = OWN_VERSIONS.get(name, SCHEMA_VERSION)
-    if declared is None or speaks not in declared:
+    if declared is None or SCHEMA_VERSION not in declared:
         return [
             f"schemas/{name}.schema.json accepts schema_version "
             f"{sorted(declared) if declared else None}, "
-            f"but its reader speaks {speaks}"
+            f"but its reader speaks {SCHEMA_VERSION}"
         ]
     return []
 

@@ -1,0 +1,214 @@
+'on':
+  workflow_call:
+    inputs:
+      workflow_sha:
+        type: string
+        required: true
+      prefix:
+        type: string
+        default: ''
+      run:
+        type: string
+        required: true
+      environment:
+        type: string
+        default: 'null'
+      code:
+        type: string
+        default: 'null'
+      language:
+        type: string
+        default: 'null'
+      input:
+        type: string
+        default: 'null'
+      answer:
+        type: string
+        default: 'null'
+      time_limit:
+        type: string
+        default: 'null'
+      memory_limit:
+        type: string
+        default: 'null'
+    outputs:
+      score:
+        value: '{"step": "${{ inputs.prefix }}compare", "output": "score"}'
+      time_ms:
+        value: '{"step": "${{ inputs.prefix }}solution", "output": "time_ms"}'
+      memory_kb:
+        value: '{"step": "${{ inputs.prefix }}solution", "output": "memory_kb"}'
+      log:
+        value: '{"step": "${{ inputs.prefix }}solution", "output": "log"}'
+    secrets:
+      checkout:
+        required: true
+jobs:
+  solution:
+    name: ${{ inputs.prefix }}solution
+    runs-on: unicon-exec-${{ fromJSON(inputs.run).exec_slot }}
+    timeout-minutes: ${{ fromJSON(inputs.run).minutes[format('{0}solution', inputs.prefix)] }}
+    container:
+      volumes:
+      - unicon-cache:/cache
+    steps:
+    - uses: actions/checkout@main
+      if: fromJSON(inputs.code).task || fromJSON(inputs.input).task || fromJSON(inputs.environment).task
+      with:
+        path: step/in/task
+        token: ${{ secrets.checkout }}
+        lfs: true
+        persist-credentials: false
+        sparse-checkout-cone-mode: false
+        sparse-checkout: "${{ join(fromJSON(inputs.code).task, fromJSON('\"\\n\"')) }}\n${{ join(fromJSON(inputs.input).task, fromJSON('\"\\n\"')) }}\n${{ join(fromJSON(inputs.environment).task, fromJSON('\"\\n\"')) }}"
+    - uses: actions/checkout@main
+      if: fromJSON(inputs.code).entrant || fromJSON(inputs.language).entrant || fromJSON(inputs.input).entrant || fromJSON(inputs.time_limit).entrant || fromJSON(inputs.memory_limit).entrant || fromJSON(inputs.environment).entrant
+      with:
+        repository: ${{ fromJSON(inputs.run).submission_repo }}
+        ref: ${{ fromJSON(inputs.run).submission_commit }}
+        path: step/in/submission
+        token: ${{ secrets.checkout }}
+        lfs: true
+        persist-credentials: false
+        sparse-checkout-cone-mode: false
+        sparse-checkout: "/submission.json\n${{ fromJSON(inputs.code).entrant && format('/files/{0}/', fromJSON(inputs.code).entrant) || '' }}\n${{ fromJSON(inputs.input).entrant && format('/files/{0}/', fromJSON(inputs.input).entrant) || '' }}\n${{ fromJSON(inputs.environment).entrant && format('/files/{0}/', fromJSON(inputs.environment).entrant) || '' }}"
+    - uses: forgejo/download-artifact@main
+      if: fromJSON(inputs.code).step
+      continue-on-error: true
+      with:
+        name: out-${{ fromJSON(inputs.code).step }}
+        path: step/in/art/out-${{ fromJSON(inputs.code).step }}
+    - uses: forgejo/download-artifact@main
+      if: fromJSON(inputs.language).step
+      continue-on-error: true
+      with:
+        name: out-${{ fromJSON(inputs.language).step }}
+        path: step/in/art/out-${{ fromJSON(inputs.language).step }}
+    - uses: forgejo/download-artifact@main
+      if: fromJSON(inputs.input).step
+      continue-on-error: true
+      with:
+        name: out-${{ fromJSON(inputs.input).step }}
+        path: step/in/art/out-${{ fromJSON(inputs.input).step }}
+    - uses: forgejo/download-artifact@main
+      if: fromJSON(inputs.time_limit).step
+      continue-on-error: true
+      with:
+        name: out-${{ fromJSON(inputs.time_limit).step }}
+        path: step/in/art/out-${{ fromJSON(inputs.time_limit).step }}
+    - uses: forgejo/download-artifact@main
+      if: fromJSON(inputs.memory_limit).step
+      continue-on-error: true
+      with:
+        name: out-${{ fromJSON(inputs.memory_limit).step }}
+        path: step/in/art/out-${{ fromJSON(inputs.memory_limit).step }}
+    - uses: forgejo/download-artifact@main
+      if: fromJSON(inputs.environment).step
+      continue-on-error: true
+      with:
+        name: out-${{ fromJSON(inputs.environment).step }}
+        path: step/in/art/out-${{ fromJSON(inputs.environment).step }}
+    - id: prep
+      run: unicon-step prepare
+      env:
+        RUN: ${{ inputs.run }}
+        MINUTES: ${{ fromJSON(inputs.run).minutes[format('{0}solution', inputs.prefix)] }}
+        CHECKOUT_SECONDS: '240'
+        TYPES: '{"environment": "file", "source": "folder", "language": "enum", "entry": "text", "stdin": "file", "files": "named_files", "loads": "named_files", "manifest": "file", "self_reported": "boolean", "args": "text", "time_limit": "number", "memory_limit": "number", "programs": {"source": "folder", "language": "enum", "entry": "text", "files": "named_files", "args": "text", "time_limit": "number", "memory_limit": "number", "manifest": "file", "stops_others": "boolean"}, "links": "links"}'
+        PORT_source: ${{ inputs.code }}
+        PORT_language: ${{ inputs.language }}
+        PORT_stdin: ${{ inputs.input }}
+        PORT_time_limit: ${{ inputs.time_limit }}
+        PORT_memory_limit: ${{ inputs.memory_limit }}
+        PORT_environment: ${{ inputs.environment }}
+    - name: unicon/exec@v4
+      uses: docker://ghcr.io/uniconhq/exec@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      if: steps.prep.outputs.skip != 'true'
+      continue-on-error: true
+      env:
+        UNICON_STEP_MEMORY_MB: ${{ fromJSON(inputs.run).memory[format('{0}solution', inputs.prefix)] }}
+      with:
+        entrypoint: timeout
+        args: -s KILL ${{ steps.prep.outputs.limit }} unicon-exec run ${{ github.workspace }}/step
+    - run: unicon-step seal
+    - uses: forgejo/upload-artifact@main
+      with:
+        name: out-${{ inputs.prefix }}solution
+        path: "step/outputs.json\nstep/out\nstep/skipped"
+        if-no-files-found: ignore
+  compare:
+    name: ${{ inputs.prefix }}compare
+    needs:
+    - solution
+    runs-on: unicon-exec-${{ fromJSON(inputs.run).exec_slot }}
+    timeout-minutes: ${{ fromJSON(inputs.run).minutes[format('{0}compare', inputs.prefix)] }}
+    container:
+      volumes:
+      - unicon-cache:/cache
+    steps:
+    - uses: actions/checkout@main
+      with:
+        path: step/in/task
+        token: ${{ secrets.checkout }}
+        lfs: true
+        persist-credentials: false
+        sparse-checkout-cone-mode: false
+        sparse-checkout: "/workflows/classic/diff/\n/workflows/classic/diff/program.yaml\n${{ join(fromJSON(inputs.answer).task, fromJSON('\"\\n\"')) }}\n${{ join(fromJSON(inputs.environment).task, fromJSON('\"\\n\"')) }}"
+    - uses: actions/checkout@main
+      if: fromJSON(inputs.answer).entrant || fromJSON(inputs.environment).entrant
+      with:
+        repository: ${{ fromJSON(inputs.run).submission_repo }}
+        ref: ${{ fromJSON(inputs.run).submission_commit }}
+        path: step/in/submission
+        token: ${{ secrets.checkout }}
+        lfs: true
+        persist-credentials: false
+        sparse-checkout-cone-mode: false
+        sparse-checkout: "/submission.json\n${{ fromJSON(inputs.answer).entrant && format('/files/{0}/', fromJSON(inputs.answer).entrant) || '' }}\n${{ fromJSON(inputs.environment).entrant && format('/files/{0}/', fromJSON(inputs.environment).entrant) || '' }}"
+    - uses: forgejo/download-artifact@main
+      continue-on-error: true
+      with:
+        name: out-${{ inputs.prefix }}solution
+        path: step/in/art/out-${{ inputs.prefix }}solution
+    - uses: forgejo/download-artifact@main
+      if: fromJSON(inputs.answer).step
+      continue-on-error: true
+      with:
+        name: out-${{ fromJSON(inputs.answer).step }}
+        path: step/in/art/out-${{ fromJSON(inputs.answer).step }}
+    - uses: forgejo/download-artifact@main
+      if: fromJSON(inputs.environment).step
+      continue-on-error: true
+      with:
+        name: out-${{ fromJSON(inputs.environment).step }}
+        path: step/in/art/out-${{ fromJSON(inputs.environment).step }}
+    - id: prep
+      run: unicon-step prepare
+      env:
+        RUN: ${{ inputs.run }}
+        MINUTES: ${{ fromJSON(inputs.run).minutes[format('{0}compare', inputs.prefix)] }}
+        CHECKOUT_SECONDS: '240'
+        TYPES: '{"environment": "file", "source": "folder", "language": "enum", "entry": "text", "stdin": "file", "files": "named_files", "loads": "named_files", "manifest": "file", "self_reported": "boolean", "args": "text", "time_limit": "number", "memory_limit": "number", "programs": {"source": "folder", "language": "enum", "entry": "text", "files": "named_files", "args": "text", "time_limit": "number", "memory_limit": "number", "manifest": "file", "stops_others": "boolean"}, "links": "links"}'
+        PORT_source: '{"task": "/workflows/classic/diff/"}'
+        PORT_language: '"python"'
+        PORT_manifest: '{"task": "/workflows/classic/diff/program.yaml"}'
+        PORT_time_limit: '"3"'
+        PORT_memory_limit: '"256"'
+        PORT_files/output: '{"step": "${{ inputs.prefix }}solution", "output": "output"}'
+        PORT_files/answer: ${{ inputs.answer }}
+        PORT_environment: ${{ inputs.environment }}
+    - name: unicon/exec@v4
+      uses: docker://ghcr.io/uniconhq/exec@sha256:1111111111111111111111111111111111111111111111111111111111111111
+      if: steps.prep.outputs.skip != 'true'
+      continue-on-error: true
+      env:
+        UNICON_STEP_MEMORY_MB: ${{ fromJSON(inputs.run).memory[format('{0}compare', inputs.prefix)] }}
+      with:
+        entrypoint: timeout
+        args: -s KILL ${{ steps.prep.outputs.limit }} unicon-exec run ${{ github.workspace }}/step
+    - run: unicon-step seal
+    - uses: forgejo/upload-artifact@main
+      with:
+        name: out-${{ inputs.prefix }}compare
+        path: "step/outputs.json\nstep/out\nstep/skipped"
+        if-no-files-found: ignore

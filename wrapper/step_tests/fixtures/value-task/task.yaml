@@ -1,0 +1,21 @@
+name: Mean
+inputs:
+  code:
+    entrant:
+      label: Your solution
+  language:
+    entrant:
+      options:
+      - python
+scoring:
+  values:
+    mean:
+      block: exec
+      program: programs/mean/
+      language: python
+      over:
+        runs: all
+  show:
+    always:
+      values:
+      - mean

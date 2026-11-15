@@ -1,4 +1,5 @@
 image: ghcr.io/uniconhq/primitive-sandbox-run@sha256:2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a
+command: [/usr/local/bin/sandbox-run]
 title: Run program
 description: Runs a program on an input and records its output, time and memory.
 schema_version: 6

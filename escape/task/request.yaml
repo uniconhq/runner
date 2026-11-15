@@ -1,0 +1,43 @@
+# The escape fixtures' task: one run an attack, each shown at once with
+# its attack's file, so its name, its memory limit and all it reports,
+# with 64 MB of memory but where an attack must hold more to show its
+# bound. The driver saves it on the org's own copy of ../request.yaml,
+# writing the org's name over `escape-org`.
+name: Escape
+workflow: escape-org/escape@v1
+inputs:
+  code: {entrant: {label: The attacker, max_size: 1MB}}
+  check: check/
+  check_manifest: check/program.yaml
+  allowed: check/allowed
+  time_limit: 2
+runs:
+  - {attack: attacks/network.in, memory_limit: 64}
+  - {attack: attacks/sockets.in, memory_limit: 64}
+  - {attack: attacks/files.in, memory_limit: 300}
+  - {attack: attacks/kernel.in, memory_limit: 64}
+  - {attack: attacks/container.in, memory_limit: 64}
+  - {attack: attacks/secrets.in, memory_limit: 64}
+  - {attack: attacks/stdin.in, memory_limit: 64}
+  - {attack: attacks/leave-sysv.in, memory_limit: 64}
+  - {attack: attacks/find-sysv.in, memory_limit: 64}
+  - {attack: attacks/mark.in, memory_limit: 64}
+  - {attack: attacks/read-mark.in, memory_limit: 64}
+  - {attack: attacks/threads.in, memory_limit: 64}
+  - {attack: attacks/fork.in, memory_limit: 360}
+  - {attack: attacks/memory.in, memory_limit: 64}
+  - {attack: attacks/disk.in, memory_limit: 300}
+  - {attack: attacks/output.in, memory_limit: 64}
+  - {attack: attacks/sleep.in, memory_limit: 64}
+  - {attack: attacks/spin.in, memory_limit: 64}
+scoring:
+  values:
+    refused: {block: sum, over: {runs: all}, of: {run: [all, passed]}}
+  show:
+    always:
+      values: [refused]
+      runs:
+        - of: all
+          fields: [attack, memory_limit, verdict, passed, label, message,
+                   score, escaped, time_ms, memory_kb]
+submissions: {max: 50, rate: {count: 1, per: 5}}

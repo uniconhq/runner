@@ -1,0 +1,40 @@
+name: Sum of Two
+inputs:
+  code:
+    entrant:
+      label: Your solution
+  language:
+    entrant:
+      label: Language
+      options:
+      - python
+scoring:
+  values:
+    score:
+      block: div
+      of:
+      - block: sum
+        over:
+          runs: all
+        of:
+          run:
+          - all
+          - passed
+      - block: count
+        over:
+          runs: all
+  show:
+    always:
+      values:
+      - score
+      runs:
+      - of: all
+        fields:
+        - verdict
+        - passed
+checks:
+- submit:
+    code: checks/good
+    language: python
+  expect:
+    verdict: accepted

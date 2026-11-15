@@ -26,14 +26,14 @@ jobs:
       - run: uv run pytest
       # A schema change that forgets the examples is caught here, not at a grading.
       - run: uv run python scripts/check_contract_files.py
-      # The worker and primitive-base images share one base by digest.
+      # The worker and step-helper images share one base by digest.
       - name: The python base is one digest
         run: |
           found="$(grep -h '^FROM python' images/*/Dockerfile | cut -d' ' -f2 | sort -u)"
           echo "$found"
           test "$(echo "$found" | wc -l)" -eq 1
 
-  # The step wrapper in primitive-base against a real daemon. The tests
+  # unicon-step in the step helper image against a real daemon. The tests
   # build the images they need.
   docker:
     runs-on: ubuntu-latest
@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [worker, primitive-base]
+        name: [worker, step-helper]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -79,14 +79,12 @@ jobs:
             *) echo "expected the placeholder line"; exit 1 ;;
           esac
 
-      # With no data link the wrapper runs the image's command in its own
-      # place, so a primitive started directly behaves as before it.
-      - name: The wrapper runs its command without a data link
-        if: matrix.name == 'primitive-base'
+      # The standard actions run on the image's node, which must be node 20.
+      - name: The step helper has its tools
+        if: matrix.name == 'step-helper'
         run: |
-          output="$(docker run --rm unicon-primitive-base:ci echo passed through)"
-          echo "$output"
-          test "$output" = "passed through"
+          docker run --rm unicon-step-helper:ci sh -c \
+            'node --version | grep "^v20\." && git lfs version && curl --version && unicon-step 2>&1 | grep "^unicon-step: prepare or seal"'
 
   workflows:
     runs-on: ubuntu-latest

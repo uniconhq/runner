@@ -1,0 +1,40 @@
+name: Sum of Two
+workflow: unicon/classic@v6
+inputs:
+  code:
+    entrant:
+      label: Your solution
+  language:
+    entrant:
+      label: Language
+      options:
+      - python
+  time_limit: 2
+  memory_limit: 256
+runs:
+- input: 1.in
+  answer: 1.ans
+scoring:
+  values:
+    score:
+      block: div
+      of:
+      - block: sum
+        over:
+          runs: all
+        of:
+          run:
+          - all
+          - passed
+      - block: count
+        over:
+          runs: all
+  show:
+    always:
+      values:
+      - score
+      runs:
+      - of: all
+        fields:
+        - verdict
+        - passed

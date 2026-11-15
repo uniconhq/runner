@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/uniconhq/runner/main/schemas/submission.schema.json",
   "title": "Unicon submission",
-  "description": "submission.json at the root of a submission commit, for a task on a run workflow. A submit writes one commit to the entrant's submission repo, as the entrant: the files of every file and folder input under files/<input id>/, and this file naming them. An entrant input given once is its files or its value, and one inside the task's repeat is given per part, the position of its tuple from 1, its files under files/<input id>/<part>/; a run whose part is not given is skipped.",
+  "description": "submission.json at the root of a submission commit, for a task on a run workflow. A submit writes one commit to the entrant's submission repo, as the entrant: the files of every file and folder input under files/<input id>/, and this file naming them. An entrant input given once is its files or its value, and one given in parts is given per part, its number from 1, its files under files/<input id>/<part>/; a run whose part is not given is skipped.",
   "type": "object",
   "required": ["schema_version", "inputs"],
   "additionalProperties": false,
@@ -27,7 +27,7 @@
       ]
     },
     "run_input": {
-      "description": "An entrant input given once, its files or its value, or one inside the task's repeat, given per part.",
+      "description": "An entrant input given once, its files or its value, or one given in parts, given per part.",
       "oneOf": [
         { "$ref": "#/$defs/files" },
         { "$ref": "#/$defs/value" },
@@ -35,7 +35,7 @@
       ]
     },
     "parts": {
-      "description": "An entrant input inside the task's repeat: one entry per part given, keyed by the position of its tuple from 1, so a label never shows a file's name. A part left out is not given, and every run made from its tuple is skipped.",
+      "description": "An entrant input given in parts: one entry per part given, keyed by its number from 1, so a label never shows a file's name. A part left out is not given, and every run naming it is skipped.",
       "type": "object",
       "required": ["parts"],
       "additionalProperties": false,

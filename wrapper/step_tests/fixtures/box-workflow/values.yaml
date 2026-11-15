@@ -1,0 +1,10 @@
+description: Runs the inner workflow, then counts its words.
+inputs:
+  code:
+    type: folder
+    title: Code
+  name:
+    type: text
+outputs:
+  words:
+    title: Words

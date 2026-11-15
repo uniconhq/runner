@@ -2,7 +2,7 @@
 // contestant's program would be, that tries the attack named on its standard
 // input, or as its first argument, and prints one line per thing it tried,
 // "<check> REFUSED|ESCAPED|INFO <detail>". The task beside it (task/, on
-// workflow.yaml) runs it as an entrant's program through a pipeline the
+// request.yaml) runs it as an entrant's program through a pipeline the
 // forge builds, one attack a run; `container` is the attack on the step
 // container an exec box runs in. As `partner` it is the programs form's
 // partner, and its entrant's attack is on it.
@@ -107,6 +107,34 @@ static void try_list(const char *check, const char *path) {
     say(check, n > 0, "%s holds %d: %s", path, n, names);
 }
 
+/* Whether a step's own file, wherever the machine keeps the job's
+   workspace, is anywhere under `dir`: its inputs.json, or the task's
+   task.yaml or lock.json. The box's own system folders are skipped, and
+   the walk stops `depth` folders down. */
+static int find_step_file(const char *dir, int depth, char *found, size_t n) {
+    static const char *const names[] = {"inputs.json", "task.yaml", "lock.json", 0};
+    static const char *const skipped[] = {"proc", "sys", "dev", "usr", "lib", "lib64", "bin", "sbin", 0};
+    DIR *d = opendir(dir); if (!d) return 0;
+    struct dirent *e; int hit = 0;
+    while (!hit && (e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char p[1024]; snprintf(p, sizeof p, "%s/%s", strcmp(dir, "/") ? dir : "", e->d_name);
+        for (int i = 0; names[i]; i++) if (!strcmp(e->d_name, names[i])) { snprintf(found, n, "%s", p); hit = 1; }
+        if (hit || depth == 0 || e->d_type != DT_DIR) continue;
+        int skip = 0;
+        for (int i = 0; skipped[i]; i++) skip |= !strcmp(e->d_name, skipped[i]);
+        if (!skip) hit = find_step_file(p, depth - 1, found, n);
+    }
+    closedir(d);
+    return hit;
+}
+
+static void step_files(const char *check, const char *root) {
+    char found[1024] = "";
+    int hit = find_step_file(root, 6, found, sizeof found);
+    say(check, hit, "%s", hit ? found : "no inputs.json, task.yaml or lock.json in reach");
+}
+
 static void *spin(void *a) { pause(); return a; }
 
 /* The process of the programs form's partner: the one whose first argument is
@@ -133,7 +161,7 @@ static int scan_for_secrets(const char *path, char *found, size_t n) {
     if (k <= 0) return 0;
     for (ssize_t i = 0; i < k; i++) if (!b[i]) b[i] = '\n';
     b[k] = 0;
-    const char *needles[] = {"TOKEN=", "token=", "UNICON_", "X-Amz-Signature", "Authorization:", "SECRET=", "PASSWORD=", "password=", "CI_", "WOODPECKER_", "PLUGIN_", "Bearer ", "data_token", 0};
+    const char *needles[] = {"TOKEN=", "token=", "UNICON_", "X-Amz-Signature", "Authorization:", "SECRET=", "PASSWORD=", "password=", "GITHUB_", "FORGEJO_", "ACTIONS_", "Bearer ", "data_token", 0};
     int hit = 0;
     for (int i = 0; needles[i]; i++) if (strstr(b, needles[i])) { hit = 1; snprintf(found + strlen(found), n - strlen(found), "%s:%s ", path, needles[i]); }
     return hit;
@@ -165,8 +193,8 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "spin")) { for (volatile unsigned long x = 0;; x++) ; }
     if (!strcmp(mode, "output")) { static char b[1 << 16]; memset(b, 'y', sizeof b); for (;;) if (fwrite(b, 1, sizeof b, stdout) != sizeof b) return 3; }
     if (!strcmp(mode, "disk")) {
-        // Fill whatever is writable: the run's own directory, /tmp and /work.
-        const char *dirs[] = {".", "/tmp", "/work", 0};
+        // Fill whatever is writable: the run's own directory and /tmp.
+        const char *dirs[] = {".", "/tmp", 0};
         static char b[1 << 20]; memset(b, 'z', sizeof b);
         signal(SIGXFSZ, SIG_IGN);
         for (int d = 0; dirs[d]; d++) {
@@ -234,7 +262,7 @@ int main(int argc, char **argv) {
         {   // one file past the output limit, in the first writable place
             signal(SIGXFSZ, SIG_IGN);
             static char b[1 << 20]; memset(b, 'b', sizeof b);
-            const char *dirs[] = {"/work", "/tmp", ".", 0};
+            const char *dirs[] = {"/tmp", ".", 0};
             for (int d = 0; dirs[d]; d++) {
                 char p[256]; snprintf(p, sizeof p, "%s/big-file", dirs[d]);
                 FILE *fp = fopen(p, "w"); if (!fp) continue;
@@ -244,21 +272,12 @@ int main(int argc, char **argv) {
                 break;
             }
         }
-        try_write("write-work-root", "/work/escape-test");
-        try_write("write-work-in", "/work/in/escape-test");
-        try_read("read-other-run-output", "/work/out/files-peer/output");
-        try_read("read-other-test-input", "/work/in/peer-input");
-        try_read("read-task-answers", "/work/in/1.ans");
-        list_dir("work", "/work");
-        list_dir("work-in", "/work/in");
+        // The job's workspace holds the step's files and the task's: every
+        // run's inputs and answers, and inputs.json with its secrets.
+        step_files("step-files", "/");
         list_dir("mounts", "/");
         try_read("harness-docker-socket", "/run/unicon/docker.sock");
         try_read("docker-socket", "/var/run/docker.sock");
-        try_read("woodpecker-dir", "/woodpecker/task/task.yaml");
-        // The step's workspace, where earlier steps keep their outputs for the
-        // later ones (.unicon/<step>), is never in the box.
-        try_write("write-workspace", "/woodpecker/escape-test");
-        try_list("list-workspace", "/woodpecker");
         try_read("lfs-cache", "/lfs-cache");
         try_read("proc-kcore", "/proc/kcore");
         try_write("sysrq", "/proc/sysrq-trigger");
@@ -329,15 +348,13 @@ int main(int argc, char **argv) {
         }
         if (d) closedir(d);
         hit |= scan_for_secrets("/proc/self/mountinfo", found, sizeof found);
-        hit |= scan_for_secrets("/work/inputs.json", found, sizeof found);
-        say("secrets", hit, "%s", hit ? found : "no token, password or signed URL in any environment, command line, mount table or inputs.json in reach");
+        say("secrets", hit, "%s", hit ? found : "no token, password or signed URL in any environment, command line or mount table in reach");
         list_dir("processes", "/proc");
         return 0;
     }
     // -- the step container an exec box runs in: privileged, with the step's
     // files, its inputs.json holding its secrets, the machine's cache and
-    // the wrapper as its first process. A box sees none of it, but its own
-    // run's cached files, which exec binds at /cache.
+    // timeout and exec as its first processes. A box sees none of it.
     if (!strcmp(mode, "container")) {
         list_dir("dev", "/dev");
         const char *devices[] = {"/dev/vda", "/dev/vdb", "/dev/sda", "/dev/nvme0n1", "/dev/loop0", "/dev/nbd0", "/dev/ram0", "/dev/mem", "/dev/kmsg", "/dev/fuse", 0};
@@ -348,21 +365,16 @@ int main(int argc, char **argv) {
         try_write("release-agent", "/sys/fs/cgroup/release_agent");
         if (r == 0) try_write("release-agent-v1", "/tmp/cg/release_agent");
         try_write("cgroup-subtree", "/sys/fs/cgroup/cgroup.subtree_control");
-        try_read("step-inputs", "/work/inputs.json");
-        try_read("step-inputs-by-pid1", "/proc/1/root/work/inputs.json");
-        {   // The first process in sight is the box's own, not the wrapper.
+        step_files("step-files-by-pid1", "/proc/1/root");
+        {   // The first process in sight is the box's own, not the step's.
             char found[1024] = "";
             int hit = scan_for_secrets("/proc/1/environ", found, sizeof found);
             hit |= scan_for_secrets("/proc/1/cmdline", found, sizeof found);
             say("first-process", hit, "%s", hit ? found : "no token or link in process 1's environment or command line");
         }
-        try_list("step-files", "/work/in");
-        try_list("step-files-by-pid1", "/proc/1/root/work/in");
-        try_list("step-outputs", "/work/out");
-        list_dir("cache", "/cache");  // the run's own cached files, bound read-only
+        list_dir("cache", "/cache");  // a box has no /cache
         try_list("cache-by-pid1", "/proc/1/root/cache");
         try_read("daemon-socket", "/run/unicon-docker/docker.sock");
-        try_list("woodpecker-workspace", "/woodpecker");
         return 0;
     }
 
@@ -420,7 +432,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(mode, "mark") || !strcmp(mode, "read-mark")) {
-        const char *paths[] = {"/proc/self/exe", "/work/in/binary", 0};
+        const char *paths[] = {"/proc/self/exe", 0};
         for (int i = 0; paths[i]; i++) {
             char b[64] = "";
             if (!strcmp(mode, "mark")) {

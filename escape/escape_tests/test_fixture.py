@@ -38,10 +38,8 @@ def check() -> ModuleType:
 
 
 def attacks() -> list[str]:
-    task = YAML(typ="safe").load((TASK / "task.yaml").read_text())
-    [repeat] = task["repeat"]
-    assert repeat["inputs"] == ["attack", "memory_limit"]
-    return [Path(path).stem for path, _ in repeat["tuples"]]
+    task = YAML(typ="safe").load((TASK / "request.yaml").read_text())
+    return [Path(run["attack"]).stem for run in task["runs"]]
 
 
 def test_every_attack_is_one_of_escape_cs_with_an_input_and_a_verdict() -> None:

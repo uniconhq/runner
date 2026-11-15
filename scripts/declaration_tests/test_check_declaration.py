@@ -16,6 +16,7 @@ REPO_ROOT = Path(__file__).parents[2]
 
 DECLARATION = """\
 schema_version: 6
+command: [/usr/local/bin/exec]
 batch: false
 limits:
   {time_ms: 60000, cpu_ms: 60000, memory_mb: 1024, pids: 128, output_mb: 64, gpus: 0}
@@ -77,6 +78,15 @@ def test_an_image_line_is_refused(schema: dict[str, Any], tmp_path: Path) -> Non
     assert found == [
         "primitive.yaml has an image line; the release manifest supplies it"
     ]
+
+
+def test_a_declaration_without_a_command_is_refused(
+    schema: dict[str, Any], tmp_path: Path
+) -> None:
+    text = DECLARATION.replace("command: [/usr/local/bin/exec]\n", "")
+    found = check_declaration.problems(schema, _repo(tmp_path, text))
+    assert len(found) == 1
+    assert "command" in found[0]
 
 
 @pytest.mark.parametrize("line", ["name: unicon/compile\n", "version: v2\n"])
@@ -280,6 +290,7 @@ def test_a_field_the_contract_does_not_know_is_refused(
 
 DECLARATION_V6 = """\
 schema_version: 6
+command: [/usr/local/bin/exec]
 batch: true
 cache: true
 limits:
@@ -347,6 +358,7 @@ def test_equal_bounds_conform(schema: dict[str, Any], tmp_path: Path) -> None:
 
 DECLARATION_PROGRAMS = """\
 schema_version: 6
+command: [/usr/local/bin/exec]
 batch: true
 limits:
   {time_ms: 4000, cpu_ms: 4000, memory_mb: 512, pids: 1056, output_mb: 64, gpus: 0}
@@ -510,6 +522,7 @@ def test_the_command_line_names_the_schema_and_the_repo(
 
 FORMS = """\
 schema_version: 6
+command: [/usr/local/bin/exec]
 batch: true
 forms:
   one:
@@ -565,6 +578,7 @@ def test_two_forms_a_step_could_fit_both_of_are_refused(
     either lacks, so the forge could not pick one."""
     text = """\
 schema_version: 6
+command: [/usr/local/bin/exec]
 forms:
   one:
     limits: {time_ms: 1, cpu_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}
