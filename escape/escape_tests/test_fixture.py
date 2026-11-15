@@ -38,7 +38,7 @@ def check() -> ModuleType:
 
 
 def attacks() -> list[str]:
-    task = YAML(typ="safe").load((TASK / "task.yaml").read_text())
+    task = YAML(typ="safe").load((TASK / "request.yaml").read_text())
     [repeat] = task["repeat"]
     assert repeat["inputs"] == ["attack", "memory_limit"]
     return [Path(path).stem for path, _ in repeat["tuples"]]

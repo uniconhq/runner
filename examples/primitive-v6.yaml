@@ -1,4 +1,5 @@
 image: ghcr.io/uniconhq/primitive-exec@sha256:3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b
+command: [/usr/local/bin/exec]
 title: Run program
 description: Compiles a program once, runs it under limits and records its output, time and memory.
 schema_version: 6

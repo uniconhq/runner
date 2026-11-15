@@ -1,4 +1,5 @@
 image: ghcr.io/uniconhq/primitive-exec@sha256:3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b
+command: [/usr/local/bin/exec]
 title: Run programs
 description: Compiles and runs one program, or several linked by pipes, under limits, and records how each ended.
 schema_version: 6

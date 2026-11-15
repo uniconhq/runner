@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/uniconhq/runner/main/schemas/primitive.schema.json",
   "title": "Unicon primitive contract",
-  "description": "How a grading step and a primitive image talk, and how a primitive declares itself. A step is one container from the step's image, whose entrypoint, the step wrapper of primitive-base, fetches the step's job and puts inputs.json and the input files under in/ in /work; the primitive, the image's command, runs there and writes outputs.json and the output files under out/, which the wrapper uploads once the primitive exits. A primitive reads the paths inputs.json names and assumes nothing else; it never sees the forge or the plan, and the network only when its declaration says network: true. The same file describes primitive.yaml, the declaration the forge reads: a document is exactly one of inputs.json, outputs.json or a declaration.",
+  "description": "How a grading step and a primitive image talk, and how a primitive declares itself. A step is one job: its checkouts and download put the input files under in/, the step helper writes inputs.json naming them where they are, then the primitive's image runs as a step of its own on that folder, its command, named in its version, given the folder as its one argument, under timeout, which the image must have (coreutils). The primitive writes outputs.json and the output files under out/ there, and the job uploads them. A primitive reads the paths inputs.json names and assumes nothing else; it never sees the forge or the plan, and the network only when its declaration says network: true. The same file describes primitive.yaml, the declaration the forge reads: a document is exactly one of inputs.json, outputs.json or a declaration.",
   "oneOf": [
     { "$ref": "#/$defs/inputs_file" },
     { "$ref": "#/$defs/outputs_file" },
@@ -10,7 +10,7 @@
   ],
   "$defs": {
     "inputs_file": {
-      "description": "inputs.json, written by the step wrapper before the primitive starts. inputs for a step done once or for one run; batch for a primitive that takes many runs in one container.",
+      "description": "inputs.json, written by the step helper before the primitive starts. inputs for a step done once or for one run; batch for a primitive that takes many runs in one container.",
       "type": "object",
       "required": ["schema_version"],
       "additionalProperties": false,
@@ -90,7 +90,7 @@
     "declaration": {
       "description": "primitive.yaml, what the forge reads for one version of a primitive. The repo at the forge is the name and its tag the version, so the file names neither. In the primitive's own GitHub repo the file has no image line; bootstrap writes the image by digest from the release manifest into the version it creates at the forge, so a repo's CI validates its file with a placeholder digest filled in.",
       "type": "object",
-      "required": ["schema_version", "image"],
+      "required": ["schema_version", "image", "command"],
       "additionalProperties": false,
       "properties": {
         "title": {
@@ -107,12 +107,18 @@
           "const": 6
         },
         "image": {
-          "description": "The image this version runs from, by digest.",
+          "description": "The image this version runs from, by digest. It has timeout (coreutils), which the step runs its command under.",
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9._-]*(:[0-9]{1,5})?(/[a-z0-9][a-z0-9._-]*)+@sha256:[0-9a-f]{64}$"
         },
+        "command": {
+          "description": "The command the image runs on the step folder, given the folder as its one argument after these, under timeout.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
         "batch": {
-          "description": "true when the primitive takes many runs in one container, so a step done per run is one Woodpecker step holding the pipeline's runs of it. false when left out.",
+          "description": "true when the primitive takes many runs in one container. A step done per run needs it: the step's job hands the primitive every run of it as one batch. false when left out.",
           "type": "boolean"
         },
         "network": {
@@ -120,7 +126,7 @@
           "type": "boolean"
         },
         "cache": {
-          "description": "true when the primitive reads the task's files through the machine's cache, so its step is given the cache. false when left out: the step's files are copied in.",
+          "description": "true when the primitive keeps what it builds in the machine's cache, so its job is given the cache at /cache. false when left out.",
           "type": "boolean"
         },
         "forms": {
@@ -530,7 +536,7 @@
       }
     },
     "file": {
-      "description": "A file in the working directory, by a path relative to /work: under in/ for an input, under out/ for an output, with no empty, . or .. segment.",
+      "description": "A file in the step folder, by a path relative to it: under in/ for an input, under out/ for an output, with no empty, . or .. segment.",
       "type": "object",
       "required": ["file"],
       "additionalProperties": false,
@@ -542,7 +548,7 @@
       }
     },
     "folder": {
-      "description": "A folder in the working directory, by a path relative to /work, the tree under it with its layout.",
+      "description": "A folder in the step folder, by a path relative to it, the tree under it with its layout.",
       "type": "object",
       "required": ["folder"],
       "additionalProperties": false,

@@ -51,8 +51,8 @@ jobs:
       - run: uv run ruff check .
       - run: uv run mypy
       - run: uv run pytest
-      # Builds unicon-primitive-base:lab and runs the step wrapper in it: the
-      # image the release pushes.
+      # Builds unicon-step-helper:lab and runs unicon-step in it: the image
+      # the release pushes.
       - run: uv run pytest -m docker
       - run: uv run python scripts/check_contract_files.py
 
@@ -70,7 +70,7 @@ jobs:
       # Exactly the tested images, handed to the job that pushes them.
       - name: Save the two images
         run: |
-          docker save -o images.tar unicon-worker:lab unicon-primitive-base:lab
+          docker save -o images.tar unicon-worker:lab unicon-step-helper:lab
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: images
@@ -85,7 +85,7 @@ jobs:
       packages: write
     outputs:
       worker: ${{ steps.push.outputs.worker }}
-      primitive-base: ${{ steps.push.outputs.primitive-base }}
+      step-helper: ${{ steps.push.outputs.step-helper }}
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -99,13 +99,13 @@ jobs:
 
       # Two images, each tagged with the release and never :latest. A grading
       # machine pins the worker by digest, so a moving tag would change what
-      # it runs under it. The primitives' releases build on primitive-base by
-      # this release's tag.
+      # it runs under it, and forge names the step helper by digest in every
+      # file it builds.
       - id: push
         name: Push the tested images and read their digests
         run: |
           docker load -i images.tar
-          for name in worker primitive-base; do
+          for name in worker step-helper; do
             target="ghcr.io/uniconhq/$name:$GITHUB_REF_NAME"
             docker tag "unicon-$name:lab" "$target"
             docker push "$target"
@@ -134,20 +134,20 @@ jobs:
       - name: Write images.json
         env:
           WORKER: ${{ needs.publish.outputs.worker }}
-          PRIMITIVE_BASE: ${{ needs.publish.outputs.primitive-base }}
+          STEP_HELPER: ${{ needs.publish.outputs.step-helper }}
         run: |
           cat > images.json <<EOF
           {
             "release": "$GITHUB_REF_NAME",
             "images": {
               "worker": "ghcr.io/uniconhq/worker@$WORKER",
-              "primitive-base": "ghcr.io/uniconhq/primitive-base@$PRIMITIVE_BASE"
+              "step-helper": "ghcr.io/uniconhq/step-helper@$STEP_HELPER"
             }
           }
           EOF
           cat images.json
 
-      # The five contract files and the two digests are what the rest of the
+      # The three contract files and the two digests are what the rest of the
       # platform pins.
       - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         # zizmor: ignore[superfluous-actions] one step writes the body and uploads the files
@@ -156,11 +156,9 @@ jobs:
             | Image | Digest |
             |---|---|
             | `ghcr.io/uniconhq/worker:${{ github.ref_name }}` | `${{ needs.publish.outputs.worker }}` |
-            | `ghcr.io/uniconhq/primitive-base:${{ github.ref_name }}` | `${{ needs.publish.outputs.primitive-base }}` |
+            | `ghcr.io/uniconhq/step-helper:${{ github.ref_name }}` | `${{ needs.publish.outputs.step-helper }}` |
           files: |
-            schemas/plan.schema.json
             schemas/result.schema.json
             schemas/primitive.schema.json
             schemas/submission.schema.json
-            schemas/job.schema.json
             images.json

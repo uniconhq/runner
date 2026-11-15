@@ -1,2022 +1,715 @@
-"""The wrapper against a stand-in for the forge's door (stand_in.py), run in
-this process with /work, /cache and the cache's cap moved under a
-temporary folder, and a small Python program as the primitive. What needs
-a real container, a process reading /proc/1/environ, a compile including
-it and exec on isolate, is in test_image.py.
+"""`unicon-step` in this process, in a job's workspace laid out in place:
+the task, workflow and submission checkouts under `step/in/`, and earlier
+steps' artifacts under `step/in/art/`. Each step's variables are its job's
+in forge's goldens (fixtures/), with each `${{ }}` filled as Forgejo fills
+it from the call's inputs. A test stands in for the primitive by writing
+`step/outputs.json` and `step/out/`.
 """
 
 from __future__ import annotations
 
-import base64
-import errno
-import fcntl
-import hashlib
 import json
 import os
 import platform
+import re
 import shutil
-import subprocess
-import sys
-import textwrap
-import threading
-import time
-from collections.abc import Callable, Iterator
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 import unicon_step
-from step_tests.stand_in import TOKEN, StandIn, stand_in
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-SECRET = "sk-not-a-real-key-81c4"
-
-Step = Callable[..., int]
-
-
-DISK_SHORT = unicon_step.disk_short
+FIXTURES = Path(__file__).parent / "fixtures"
+RUN = "1704e1d77872"
+"""The classic task's one run."""
+WHOLE = re.compile(r"\$\{\{ (inputs|needs)\.([A-Za-z0-9_.-]+) \}\}")
 
 
-@pytest.fixture(autouse=True)
-def roomy_disk(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The cache's disk with room to spare, whatever the tester's disk
-    holds, but in the tests of the disk's rule."""
-    monkeypatch.setattr(unicon_step, "disk_short", lambda root: False)
+def write(path: Path | str, text: str) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(text)
 
 
-@pytest.fixture
-def server() -> Iterator[StandIn]:
-    with stand_in() as state:
-        yield state
+def checkout(case: str, into: str) -> None:
+    shutil.copytree(FIXTURES / case, Path("step/in", into))
+
+
+def jobs(case: str, file: str) -> dict[str, Any]:
+    path = FIXTURES / case / ".forgejo/workflows" / file
+    found: dict[str, Any] = yaml.safe_load(path.read_text())["jobs"]
+    return found
+
+
+def filled(text: str, inputs: Mapping[str, str], needs: Mapping[str, str]) -> str:
+    """`text` as Forgejo gives it: a whole input or nested output by its
+    value, `null` for an input not passed, and the prefix written in."""
+    whole = WHOLE.fullmatch(text)
+    if whole is not None and whole[1] == "inputs":
+        return inputs.get(whole[2], "null")
+    if whole is not None:
+        return needs[whole[2]]
+    return text.replace("${{ inputs.prefix }}", inputs.get("prefix", ""))
+
+
+def called(case: str, file: str, job: str, outer: Mapping[str, str]) -> dict[str, str]:
+    """What the call `job` passes the workflow it calls."""
+    given = jobs(case, file)[job]["with"]
+    return {name: filled(value, outer, {}) for name, value in given.items()}
+
+
+def variables(
+    job: str,
+    inputs: Mapping[str, str],
+    case: str = "classic-workflow",
+    file: str = "main.yml",
+    needs: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """The variables the job `job` of `case`'s `file` gives `prepare`."""
+    steps = jobs(case, file)[job]["steps"]
+    prep = next(each for each in steps if each.get("id") == "prep")
+    return {
+        name: filled(value, inputs, needs or {}) for name, value in prep["env"].items()
+    }
+
+
+GRADE = called("classic-task", "grade.yml", "grade", {})
+"""The classic task's call of the classic workflow."""
+
+
+def submitted(inputs: dict[str, Any]) -> None:
+    document = {"schema_version": 6, "inputs": inputs}
+    write("step/in/submission/submission.json", json.dumps(document))
 
 
 @pytest.fixture
 def work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    root = tmp_path / "work"
-    root.mkdir()
-    monkeypatch.setattr(unicon_step, "WORK", root)
-    monkeypatch.setattr(unicon_step, "CACHE", tmp_path / "cache")
-    monkeypatch.setattr(unicon_step, "CACHE_CAP_FILE", tmp_path / "no-cap")
-    monkeypatch.setattr(unicon_step, "undumpable", lambda: None)
-    monkeypatch.setattr(unicon_step, "BACKOFF", 0.0)
-    monkeypatch.setattr(unicon_step, "mounted", lambda path: True)
-    monkeypatch.delenv("CI", raising=False)
-    (tmp_path / "cache").mkdir()
-    return root
-
-
-@pytest.fixture
-def step(
-    server: StandIn, work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Step:
-    """Run the wrapper once over the stand-in's job, with `source` as the
-    primitive's program, and return its exit code."""
-    monkeypatch.setenv("PLUGIN_DATA_URL", server.door)
-    monkeypatch.setenv("PLUGIN_DATA_TOKEN", TOKEN)
-
-    def run(source: str = WRITES_ACCEPTED, **job: Any) -> int:
-        for path in work.iterdir():
-            if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path)
-            else:
-                path.unlink()
-        server.ended = False
-        server.job = {
-            "schema_version": 2,
-            "inputs": {"schema_version": 6, "inputs": {}},
-            "files": [],
-            "uploads": f"{server.door}/uploads",
-            "done": f"{server.door}/done",
-            "time_limit": 30,
-            "fail_on_non_accepted": True,
-        } | job
-        program = tmp_path / "primitive.py"
-        program.write_text(textwrap.dedent(source))
-        return unicon_step.main(["unicon-step", sys.executable, str(program)])
-
-    return run
-
-
-ACCEPTED = '{"schema_version": 6, "outputs": {"outcome": "accepted"}}'
-WRITES_ACCEPTED = f"open('outputs.json', 'w').write({ACCEPTED!r})"
-
-
-def a_file(server: StandIn, name: str, content: bytes, **entry: Any) -> dict[str, Any]:
-    """A download entry for `content`, served by the stand-in as `name`."""
-    server.files[name] = content
-    return {
-        "path": f"in/{name}",
-        "url": server.link(name),
-        "sha256": hashlib.sha256(content).hexdigest(),
-        "size": len(content),
-    } | entry
-
-
-def test_a_step_places_its_files_runs_the_primitive_and_reports(
-    step: Step, server: StandIn, work: Path
-) -> None:
-    files = [a_file(server, "Xa9", b"3 4\n"), a_file(server, "Qm2", b"ok")]
-    files[1]["url"] = server.link("Qm2", by_door=True)
-    source = """
-    import json, os
-    inputs = json.load(open("inputs.json"))
-    total = sum(map(int, open(inputs["inputs"]["numbers"]["file"]).read().split()))
-    os.makedirs("out/1")
-    open("out/1/sum", "w").write(str(total))
-    json.dump({"schema_version": 6, "outputs": {"sum": {"file": "out/1/sum"},
-               "outcome": "accepted"}}, open("outputs.json", "w"))
-    """
-    inputs = {"schema_version": 6, "inputs": {"numbers": {"file": "in/Xa9"}}}
-
-    assert step(source, files=files, inputs=inputs) == 0
-
-    assert server.put["out/1/sum"] == b"7"
-    assert server.outputs()["outputs"]["outcome"] == "accepted"
-    listed = {f["path"]: f for f in server.asked[0]["files"]}
-    assert listed["out/1/sum"] == {
-        "path": "out/1/sum",
-        "sha256": hashlib.sha256(b"7").hexdigest(),
-        "size": 1,
-    }
-    assert server.calls("POST", "/door/done") == 1
-    assert (work / "in" / "Qm2").read_bytes() == b"ok"
-
-
-def test_the_token_goes_only_to_the_door_and_never_in_a_link(
-    step: Step, server: StandIn
-) -> None:
-    files = [a_file(server, "Xa9", b"data"), a_file(server, "Qm2", b"door")]
-    files[1]["url"] = server.link("Qm2", by_door=True)
-    source = WRITES_ACCEPTED + "\nimport os; os.makedirs('out'); open('out/x', 'w')"
-
-    assert step(source, files=files) == 0
-
-    for seen in server.seen:
-        assert TOKEN not in seen.path
-        door = seen.path.startswith("/door")
-        assert seen.authorization == (f"Bearer {TOKEN}" if door else None), seen
-    assert {s.path.split("?")[0] for s in server.seen if s.method == "PUT"} == {
-        "/put/outputs.json",
-        "/put/out/x",
-    }
-
-
-def test_a_file_whose_hash_is_not_the_jobs_refuses_the_step(
-    step: Step, server: StandIn, work: Path
-) -> None:
-    entry = a_file(server, "Xa9", b"the right bytes")
-    server.files["Xa9"] = b"the wrong bytes"
-    ran = work.parent / "ran"
-
-    code = step(f"open({str(ran)!r}, 'w')", files=[entry])
-
-    assert code == 1
-    assert not ran.exists()
-    error = server.outputs()["error"]
-    assert "is not the length and SHA-256 the job names" in error
-    assert server.calls("POST", "/door/done") == 1
-    assert not (work / "in" / "Xa9").exists()
-
-
-def test_a_file_longer_than_the_job_says_is_refused(
-    step: Step, server: StandIn
-) -> None:
-    entry = a_file(server, "Xa9", b"short")
-    server.files["Xa9"] = b"short and then a great deal more"
-
-    assert step(files=[entry]) == 1
-    assert "length and SHA-256" in server.outputs()["error"]
-
-
-def test_the_time_limit_kills_the_primitive_and_what_it_started(
-    step: Step, server: StandIn, work: Path
-) -> None:
-    pid_file = work.parent / "child"
-    source = f"""
-    import subprocess, time
-    child = subprocess.Popen(["sleep", "60"])
-    open({str(pid_file)!r}, "w").write(str(child.pid))
-    time.sleep(60)
-    """
-    started = time.monotonic()
-
-    code = step(source, time_limit=1)
-
-    assert code == 1
-    assert time.monotonic() - started < 20
-    assert "time limit of 1 s" in server.outputs()["error"]
-    child = int(pid_file.read_text())
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        try:
-            os.kill(child, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.1)
-    else:
-        pytest.fail("the primitive's own child outlived the time limit")
-
-
-def test_the_link_the_token_and_secrets_are_gone_from_the_primitives_environment(
-    step: Step, server: StandIn, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("PLUGIN_MODEL_KEY", SECRET)
-    monkeypatch.setenv("PLUGIN_ANOTHER", "not named by the job")
-    monkeypatch.setenv("KEPT", "yes")
-    source = (
-        """
-    import json, os
-    os.makedirs("out")
-    json.dump(dict(os.environ), open("out/env.json", "w"))
-    inputs = json.load(open("inputs.json"))
-    open("out/key", "w").write(inputs["inputs"]["api_key"])
-    """
-        + WRITES_ACCEPTED
+    """A grading job's workspace: the classic task's test, the classic
+    workflow's diff script, and a submission of one Python file."""
+    monkeypatch.chdir(tmp_path)
+    write("step/in/task/1.in", "1 1\n")
+    write("step/in/task/1.ans", "2\n")
+    write("step/in/workflow/diff/diff.py", "print('diff')\n")
+    write("step/in/workflow/diff/program.yaml", "reports: {score: {}}\n")
+    write("step/in/submission/files/code/main.py", "print(2)\n")
+    submitted(
+        {"code": {"files": ["files/code/main.py"]}, "language": {"value": "python"}}
     )
-    inputs = {"schema_version": 6, "inputs": {"api_key": {"secret": "model_key"}}}
-
-    code = step(
-        source,
-        inputs=inputs,
-        secrets=["model_key"],
-        box_users={"first": 20480, "last": 20487},
-        step_memory_mb=400,
-    )
-
-    assert code == 0
-    seen = json.loads(server.put["out/env.json"])
-    assert not [name for name in seen if name.startswith("PLUGIN_")]
-    assert seen["KEPT"] == "yes"
-    assert seen["UNICON_BOX_USERS"] == "20480-20487"
-    assert seen["UNICON_STEP_MEMORY_MB"] == "400"
-    assert TOKEN not in server.put["out/env.json"].decode()
-    assert server.put["out/key"] == SECRET.encode()
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "github-output"))
+    return tmp_path
 
 
-def test_a_secret_the_step_was_not_given_is_an_error(
-    step: Step, server: StandIn
-) -> None:
-    inputs = {"schema_version": 6, "inputs": {"api_key": {"secret": "model_key"}}}
-
-    assert step(inputs=inputs, secrets=["model_key"]) == 1
-    assert "model_key was not given" in server.outputs()["error"]
-
-
-def test_a_secret_the_link_and_the_token_are_masked_in_the_log_and_the_outputs(
-    step: Step,
-    server: StandIn,
+def prepared(
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.setenv("PLUGIN_MODEL_KEY", SECRET)
-    said = f"key {SECRET}, link {server.door}, token {TOKEN}"
-    source = f"""
-    import json, sys
-    print({said!r})
-    print({said!r}, file=sys.stderr)
-    numbers = '"score": 1.10, "big": 1e400, "n": 12345678901234567890'
-    text = '{{"schema_version": 6, "outputs": {{"log": ' + json.dumps({said!r}) + (
-        ', ' + numbers + ', "outcome": "accepted"}}}}')
-    open("outputs.json", "w").write(text)
-    """
-
-    assert step(source, secrets=["model_key"]) == 0
-
-    printed = capsys.readouterr().out
-    assert printed.count("key ***, link ***, token ***") == 2
-    for value in (SECRET, server.door, TOKEN):
-        assert value not in printed
-    uploaded = server.put["outputs.json"].decode()
-    assert '"log":"key ***, link ***, token ***"' in uploaded
-    assert '"score":1.10' in uploaded
-    assert '"big":1e400' in uploaded
-    assert '"n":12345678901234567890' in uploaded
-
-
-def test_outputs_with_nothing_to_mask_are_uploaded_as_written(
-    step: Step, server: StandIn
-) -> None:
-    text = '{ "schema_version": 6,\n  "outputs": {"outcome": "accepted", "x": 1.0} }'
-
-    assert step(f"open('outputs.json', 'w').write({text!r})") == 0
-    assert server.put["outputs.json"] == text.encode()
-
-
-def test_a_failed_once_step_uploads_its_outputs_and_exits_non_zero(
-    step: Step, server: StandIn
-) -> None:
-    source = """
-    import json, os
-    os.makedirs("out")
-    open("out/program", "w")
-    json.dump({"schema_version": 6, "outputs": {"log": "main.c:1: error",
-               "outcome": "compile_error"}}, open("outputs.json", "w"))
-    """
-
-    assert step(source) == 1
-
-    assert server.outputs()["outputs"]["outcome"] == "compile_error"
-    assert "out/program" in server.put
-    assert server.calls("POST", "/door/done") == 1
-
-
-def test_a_step_done_per_run_exits_zero_whatever_its_outcomes(
-    step: Step, server: StandIn
-) -> None:
-    source = """
-    import json
-    batch = [{"run": "r1", "outputs": {"outcome": "accepted"}},
-             {"run": "r2", "outputs": {"outcome": "time_limit"}}]
-    json.dump({"schema_version": 6, "batch": batch}, open("outputs.json", "w"))
-    """
-
-    assert step(source, fail_on_non_accepted=False) == 0
-    assert step(source, fail_on_non_accepted=True) == 1
-
-
-def test_a_primitive_that_writes_no_outputs_is_an_error_naming_how_it_ended(
-    step: Step, server: StandIn
-) -> None:
-    assert step("raise SystemExit(3)") == 1
-    assert server.outputs() == {
-        "schema_version": 6,
-        "error": "the primitive exited with code 3 and wrote no outputs.json",
+    job: str,
+    inputs: Mapping[str, str] = GRADE,
+    *,
+    case: str = "classic-workflow",
+    file: str = "main.yml",
+    runs: list[str] | None = None,
+    early: list[str] | None = None,
+    needs: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run `prepare` as the job `job` of `case`'s `file` given `inputs`, in
+    a step folder holding only `in/`, and what it told the runner and
+    wrote."""
+    for name in ("inputs.json", "outputs.json", "skipped"):
+        Path("step", name).unlink(missing_ok=True)
+    shutil.rmtree("step/out", ignore_errors=True)
+    shutil.rmtree(unicon_step.MADE, ignore_errors=True)
+    Path(os.environ["GITHUB_OUTPUT"]).write_text("")
+    for name in list(os.environ):
+        if name.startswith(unicon_step.PORT):
+            monkeypatch.delenv(name)
+    run = {"runs": runs or [RUN], "early": early if early is not None else [RUN]}
+    for name, value in variables(job, inputs, case, file, needs).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("RUN", json.dumps(run))
+    monkeypatch.setenv("MINUTES", "5")
+    monkeypatch.setenv("CHECKOUT_SECONDS", "240")
+    unicon_step.prepare()
+    found: dict[str, Any] = {
+        "output": Path(os.environ["GITHUB_OUTPUT"]).read_text().splitlines(),
+        "skipped": Path("step/skipped").exists(),
     }
-
-    assert step("import os, signal; os.kill(os.getpid(), signal.SIGKILL)") == 1
-    assert server.outputs()["error"] == (
-        "the primitive was killed by signal 9 and wrote no outputs.json"
-    )
-
-
-def test_the_inputs_reach_inputs_json_with_each_number_as_written(
-    step: Step, server: StandIn
-) -> None:
-    whole = "9" * 5000
-    server.raw = {
-        "@fraction": "1.0000000000000000001",
-        "@exponent": "1E+2",
-        "@whole": whole,
-    }
-    inputs = {
-        "schema_version": 6,
-        "inputs": {"a": "@fraction", "b": "@exponent", "c": ["@whole", "\u00e9"]},
-    }
-    source = "import os, shutil\nos.makedirs('out')\n"
-    source += "shutil.copy('inputs.json', 'out/inputs.json')\n" + WRITES_ACCEPTED
-
-    assert step(source, inputs=inputs) == 0
-    assert server.put["out/inputs.json"].decode() == (
-        '{"schema_version":6,"inputs":{"a":1.0000000000000000001,"b":1E+2,'
-        f'"c":[{whole},"\u00e9"]}}}}'
-    )
+    for name in ("inputs", "outputs"):
+        if Path(f"step/{name}.json").exists():
+            found[name] = json.loads(Path(f"step/{name}.json").read_text())
+    return found
 
 
-def test_a_failed_step_writes_the_inputs_version_as_written(
-    step: Step, server: StandIn
-) -> None:
-    server.raw = {"@version": "6.0"}
-
-    assert step("raise SystemExit(1)", inputs={"schema_version": "@version"}) == 1
-    assert server.put["outputs.json"].startswith(b'{"schema_version":6.0,')
-
-
-def test_the_primitives_error_fails_the_step(step: Step, server: StandIn) -> None:
-    source = """
-    import json
-    json.dump({"schema_version": 6, "error": "inputs.json has no batch list"},
-              open("outputs.json", "w"))
-    """
-
-    assert step(source, fail_on_non_accepted=False) == 1
-    assert server.outputs()["error"] == "inputs.json has no batch list"
+def ran(step: str, outputs: dict[str, Any], files: dict[str, str]) -> None:
+    """Stand in for the primitive, then upload what it wrote as `step`'s
+    artifact and download it, as the next job does."""
+    write("step/outputs.json", json.dumps({"schema_version": 6} | outputs))
+    for path, text in files.items():
+        write(Path("step", path), text)
+    artifact = Path("step/in/art", f"out-{step}")
+    artifact.mkdir(parents=True)
+    shutil.copy("step/outputs.json", artifact)
+    if files:
+        shutil.copytree("step/out", artifact / "out")
 
 
-def test_a_door_that_does_not_answer_at_first_is_asked_again(
-    step: Step, server: StandIn
-) -> None:
-    server.failures = 2
-
-    assert step() == 0
-    assert server.calls("GET", "/door") == 3
-
-
-def test_a_job_the_door_refuses_ends_the_step_without_a_report(
-    step: Step, server: StandIn, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("PLUGIN_DATA_TOKEN", "another step's token")
-
-    assert step() == 2
-    assert server.put == {}
-
-
-def test_a_step_with_nothing_left_to_do_exits_zero_having_done_nothing(
-    step: Step, server: StandIn, work: Path
-) -> None:
-    server.job_code = 204
-
-    assert step() == 0
-    assert not (work / "outputs.json").exists()
-    assert [(s.method, s.path) for s in server.seen] == [("GET", "/door")]
-
-
-@pytest.mark.parametrize("code", [401, 410])
-def test_a_job_refused_for_a_finished_grading_or_an_ended_token_fails_the_step(
-    step: Step, server: StandIn, code: int
-) -> None:
-    server.job_code = code
-
-    assert step() == 2
-    assert [(s.method, s.path) for s in server.seen] == [("GET", "/door")]
-
-
-def test_an_empty_folder_the_job_names_is_made(
-    step: Step, server: StandIn, work: Path
-) -> None:
-    source = (
-        "import json, os\n"
-        "inputs = json.load(open('inputs.json'))\n"
-        "assert os.listdir(inputs['inputs']['source']['folder']) == []\n"
-    ) + WRITES_ACCEPTED
-    inputs = {"schema_version": 6, "inputs": {"source": {"folder": "in/Ef1"}}}
-    files = [{"path": "in/Ef1", "folder": True}]
-
-    assert step(source, files=files, inputs=inputs) == 0
-    assert (work / "in" / "Ef1").is_dir()
-    for wrong in (
-        {"path": "cache/a/b", "folder": True, "cached": True},
-        {"path": "in/Ef1", "folder": True, "workspace": "files"},
-        {"path": "in/..", "folder": True},
-    ):
-        assert step(files=[wrong]) == 1, wrong
-        assert "places a file at" in server.outputs()["error"]
-
-
-def test_each_upload_sends_the_checksum_its_link_is_signed_for(
-    step: Step, server: StandIn
-) -> None:
-    writes = "\nimport os; os.makedirs('out'); open('out/x', 'w').write('x')"
-    assert step(WRITES_ACCEPTED + writes) == 0
-
-    puts = {s.path.split("?")[0]: s.checksum for s in server.seen if s.method == "PUT"}
-    assert puts == {
-        f"/put/{path}": base64.b64encode(hashlib.sha256(body).digest()).decode()
-        for path, body in server.put.items()
-    }
-    assert set(puts) == {"/put/outputs.json", "/put/out/x"}
-
-
-def test_a_job_of_another_version_is_refused(step: Step, server: StandIn) -> None:
-    # #623: version 1 is the job before keep and kept files, which this
-    # wrapper refuses rather than reads.
-    assert step(schema_version=1) == 2
-    assert server.put == {}
-
-
-def test_a_file_placed_outside_in_is_refused(step: Step, server: StandIn) -> None:
-    for path in ("../etc/x", "in/../x", "/tmp/x", "out/x", "in", "cache/a/b"):
-        entry = a_file(server, "Xa9", b"x") | {"path": path}
-        assert step(files=[entry]) == 1, path
-        assert "places a file at" in server.outputs()["error"]
-
-
-def test_the_submission_is_copied_from_the_workspace_without_links(
-    step: Step,
-    server: StandIn,
-    work: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    workspace = tmp_path / "woodpecker" / "src"
-    (workspace / "files" / "solution" / "lib").mkdir(parents=True)
-    (workspace / "files" / "solution" / "main.c").write_text("int main;")
-    (workspace / "files" / "solution" / "lib" / "a.h").write_text("#pragma once")
-    monkeypatch.setenv("CI_WORKSPACE", str(workspace))
-    entry = {"path": "in/S1", "workspace": "files/solution"}
-
-    assert step(files=[entry]) == 0
-    assert (work / "in" / "S1" / "lib" / "a.h").read_text() == "#pragma once"
-
-    (workspace / "files" / "solution" / "lib" / "secret").symlink_to("/etc/hosts")
-    assert step(files=[{"path": "in/S2", "workspace": "files/solution"}]) == 1
-    assert "holds 'secret'" in server.outputs()["error"]
-    assert step(files=[{"path": "in/S3", "workspace": "../../etc"}]) == 1
-
-
-@pytest.mark.parametrize("kind", ["file", "folder"])
-def test_a_submission_linked_to_a_kept_file_is_refused(
-    step: Step,
-    server: StandIn,
-    work: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    kind: str,
-) -> None:
-    """#623, #627: the entrant's checkout may hold a link to what an
-    earlier step kept, a file or a folder, which is never copied in as the
-    entrant's own, nor a kept file reached through a link."""
-    workspace = tmp_path / "woodpecker" / "src"
-    kept = workspace / ".unicon" / "solution" / "out" / "0"
-    kept.mkdir(parents=True)
-    (kept / "output").write_bytes(b"7\n")
-    checkout = workspace / "submission" / "files"
-    checkout.mkdir(parents=True)
-    monkeypatch.setenv("CI_WORKSPACE", str(workspace))
-    if kind == "file":
-        (checkout / "main.py").symlink_to("../../.unicon/solution/out/0/output")
-        given = "submission/files/main.py"
-    else:
-        (checkout / "code").symlink_to("../../.unicon/solution/out/0")
-        given = "submission/files/code"
-
-    assert step(files=[{"path": "in/S1", "workspace": given}]) == 1
-    assert "is reached through a link" in server.outputs()["error"]
-    assert not (work / "in" / "S1").exists()
-
-    (workspace / ".unicon" / "linked").symlink_to("solution")
-    named = {
-        "path": "in/K1",
-        "workspace": ".unicon/linked/out/0/output",
-        "sha256": hashlib.sha256(b"7\n").hexdigest(),
-        "size": 2,
-    }
-    assert step(files=[named]) == 1
-    assert "is reached through a link" in server.outputs()["error"]
-
-
-def test_a_kept_file_is_copied_from_the_workspace_only_as_the_job_names_it(
-    step: Step,
-    server: StandIn,
-    work: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An earlier step's output read from the workspace is checked like a
-    download, since the entrant's checkout may have put anything there
-    (#623, #627)."""
-    workspace = tmp_path / "woodpecker" / "src"
-    kept = workspace / ".unicon" / "solution" / "out" / "0"
-    kept.mkdir(parents=True)
-    (kept / "output").write_bytes(b"7\n")
-    monkeypatch.setenv("CI_WORKSPACE", str(workspace))
-    named = {
-        "path": "in/K1",
-        "workspace": ".unicon/solution/out/0/output",
-        "sha256": hashlib.sha256(b"7\n").hexdigest(),
-        "size": 2,
-    }
-
-    assert step(files=[named]) == 0
-    assert (work / "in" / "K1").read_bytes() == b"7\n"
-
-    (kept / "output").write_bytes(b"8\n")
-    assert step(files=[named]) == 1
-    assert "is not the length and SHA-256 the job names" in server.outputs()["error"]
-
-    (kept / "output").unlink()
-    (kept / "output").mkdir()
-    assert step(files=[named]) == 1
-    assert "is not a file" in server.outputs()["error"]
-
-    half = {key: value for key, value in named.items() if key != "size"}
-    assert step(files=[half]) == 1
-    assert "places a file at" in server.outputs()["error"]
-
-
-def test_a_step_keeps_what_it_uploaded_under_out_in_its_workspace_folder(
-    step: Step,
-    server: StandIn,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    workspace = tmp_path / "woodpecker" / "src"
-    stale = workspace / ".unicon" / "solution" / "out" / "1"
-    stale.mkdir(parents=True)
-    (stale / "output").write_text("an earlier run's")
-    monkeypatch.setenv("CI_WORKSPACE", str(workspace))
-    writes = "\nimport os; os.makedirs('out/0'); open('out/0/output', 'w').write('7')"
-
-    assert step(WRITES_ACCEPTED + writes, keep=".unicon/solution") == 0
-    folder = workspace / ".unicon" / "solution"
-    assert sorted(str(p.relative_to(folder)) for p in folder.rglob("*")) == [
-        "out",
-        "out/0",
-        "out/0/output",
+def solved(step: str, outcomes: dict[str, str]) -> None:
+    """`step` done per run, each run's outcome and its output file."""
+    batch = [
+        {
+            "run": run,
+            "outputs": {"outcome": outcome, "output": {"file": f"out/{n}/output"}},
+        }
+        for n, (run, outcome) in enumerate(outcomes.items(), start=1)
     ]
-    assert (folder / "out" / "0" / "output").read_text() == "7"
-    assert set(server.put) == {"outputs.json", "out/0/output"}
+    files = {f"out/{n}/output": f"{n}\n" for n in range(1, len(outcomes) + 1)}
+    ran(step, {"batch": batch}, files)
 
-    assert step(WRITES_ACCEPTED + writes) == 0
-    assert (folder / "out" / "0" / "output").read_text() == "7"
+
+THREE = ["r1", "r2", "r3"]
+
+
+def three_runs() -> dict[str, str]:
+    """The classic task's call with three runs, each with its test."""
+    for n in (1, 2, 3):
+        write(f"step/in/task/{n}.in", f"{n} {n}\n")
+        write(f"step/in/task/{n}.ans", f"{2 * n}\n")
+    return GRADE | {
+        "input": json.dumps({"task": [f"/{n}.in" for n in (1, 2, 3)]}),
+        "answer": json.dumps({"task": [f"/{n}.ans" for n in (1, 2, 3)]}),
+    }
+
+
+def runs_of(found: dict[str, Any]) -> list[str]:
+    return [each["run"] for each in found["inputs"]["batch"]]
+
+
+# a grading
+
+
+def test_a_step_done_per_run_names_its_files_where_they_are(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    found = prepared(monkeypatch, "solution")
+
+    assert found["output"] == ["limit=60"]
+    assert found["inputs"] == {
+        "schema_version": 6,
+        "batch": [
+            {
+                "run": RUN,
+                "inputs": {
+                    "language": "python",
+                    "memory_limit": 256,
+                    "source": {"folder": "in/submission/files/code"},
+                    "stdin": {"file": "in/task/1.in"},
+                    "time_limit": 2,
+                },
+            }
+        ],
+    }
+    assert not unicon_step.MADE.exists()
+
+
+def test_a_later_step_takes_its_typed_values_files_and_manifest(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prepared(monkeypatch, "solution")
+    solved("solution", {RUN: "accepted"})
+
+    found = prepared(monkeypatch, "compare")
+
+    (only,) = found["inputs"]["batch"]
+    assert only["inputs"] == {
+        "files": {
+            "files": {
+                "answer": {"file": "in/task/1.ans"},
+                "output": {"file": "in/art/out-solution/out/1/output"},
+            }
+        },
+        "language": "python",
+        "manifest": {"file": "in/made/1/manifest.json"},
+        "memory_limit": 256,
+        "source": {"folder": "in/workflow/diff"},
+        "time_limit": 3,
+    }
+    manifest = json.loads(Path("step/in/made/1/manifest.json").read_text())
+    assert manifest == {"reports": {"score": {}}}
+
+
+def test_a_manifest_is_read_as_forge_reads_it(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(
+        "step/in/workflow/diff/program.yaml",
+        "reports: {no: {}, score: {at_least: 010}}\n",
+    )
+    prepared(monkeypatch, "solution")
+    solved("solution", {RUN: "accepted"})
+
+    prepared(monkeypatch, "compare")
+
+    manifest = json.loads(Path("step/in/made/1/manifest.json").read_text())
+    assert manifest == {"reports": {"no": {}, "score": {"at_least": 10}}}
+
+
+def test_no_named_files_reach_the_primitive_as_none(work: Path) -> None:
+    step = unicon_step.Step(
+        {
+            "RUN": json.dumps({"runs": [RUN], "early": [RUN]}),
+            "MINUTES": "5",
+            "CHECKOUT_SECONDS": "240",
+            "TYPES": json.dumps({"files": "named_files"}),
+            "PORT_files": "{}",
+        }
+    )
+
+    assert step.item(None, None) == {"files": {"files": {}}}
+
+
+def test_a_manifest_that_does_not_read_fails_the_step_and_is_never_logged(
+    work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write("step/in/workflow/diff/program.yaml", "reports: [secret\n")
+    prepared(monkeypatch, "solution")
+    solved("solution", {RUN: "accepted"})
+
+    found = prepared(monkeypatch, "compare")
+
+    assert "error" in found["outputs"] and found["output"] == ["skip=true"]
+    logged = capsys.readouterr()
+    assert "secret" not in logged.out + logged.err
 
 
 @pytest.mark.parametrize(
-    "keep", [".unicon", "out/solution", ".unicon/a/b", ".unicon/..", "/tmp/x", 5]
-)
-def test_a_keep_folder_outside_the_workspaces_own_is_refused_before_anything_runs(
-    step: Step,
-    server: StandIn,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    keep: object,
-) -> None:
-    monkeypatch.setenv("CI_WORKSPACE", str(tmp_path / "woodpecker" / "src"))
-    ran = tmp_path / "ran"
-
-    assert step(f"open({str(ran)!r}, 'w')", keep=keep) == 2
-    assert not ran.exists()
-    assert server.asked == []
-    assert server.calls("POST", "/door/done") == 0
-
-
-def test_a_keep_that_fails_to_copy_is_the_steps_error_and_leaves_no_folder(
-    step: Step,
-    server: StandIn,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    workspace = tmp_path / "woodpecker" / "src"
-    monkeypatch.setenv("CI_WORKSPACE", str(workspace))
-
-    def full(*args: object) -> None:
-        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
-
-    monkeypatch.setattr(shutil, "copyfileobj", full)
-    writes = "\nimport os; os.makedirs('out/0'); open('out/0/output', 'w').write('7')"
-
-    assert step(WRITES_ACCEPTED + writes, keep=".unicon/solution") == 1
-    error = server.outputs()["error"]
-    assert error == (
-        f"could not keep out/0/output for later steps: {os.strerror(errno.ENOSPC)}"
-    )
-    assert set(server.put) == {"outputs.json", "out/0/output"}
-    assert server.calls("POST", "/door/done") == 1
-    assert not (workspace / ".unicon" / "solution").exists()
-
-
-def test_report_mode_tells_the_door_the_pipeline_ended(
-    server: StandIn, work: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("PLUGIN_DATA_URL", f"{server.door}/ended")
-    monkeypatch.setenv("PLUGIN_DATA_TOKEN", TOKEN)
-    monkeypatch.setenv("PLUGIN_MODE", "report")
-
-    assert unicon_step.main(["unicon-step"]) == 0
-    assert [(s.method, s.path) for s in server.seen] == [("POST", "/door/ended")]
-
-
-def test_report_mode_without_an_answer_exits_non_zero(
-    server: StandIn, work: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("PLUGIN_DATA_URL", f"{server.door}/nowhere")
-    monkeypatch.setenv("PLUGIN_DATA_TOKEN", TOKEN)
-    monkeypatch.setenv("PLUGIN_MODE", "report")
-
-    assert unicon_step.main(["unicon-step"]) == 2
-
-
-def test_without_a_data_link_it_runs_the_command_in_its_place(tmp_path: Path) -> None:
-    environment = {k: v for k, v in os.environ.items() if not k.startswith("PLUGIN_")}
-    done = subprocess.run(
-        [sys.executable, unicon_step.__file__, "/bin/echo", "as", "before"],
-        capture_output=True,
-        text=True,
-        env=environment,
-        check=True,
-    )
-    assert done.stdout == "as before\n"
-
-
-def test_the_jobs_version_is_the_schemas() -> None:
-    schema = json.loads((REPO_ROOT / "schemas" / "job.schema.json").read_text())
-    assert schema["properties"]["schema_version"]["const"] == unicon_step.JOB_VERSION
-
-
-# The cache.
-
-CACHED_READ = (
-    """
-import json, os
-inputs = json.load(open("inputs.json"))
-path = inputs["inputs"]["data"]["file"]
-os.makedirs("out")
-info = {
-    "content": open(path).read(),
-    "real": os.path.realpath(path),
-    "links": os.stat(path).st_nlink,
-    "mode": oct(os.stat(os.path.dirname(os.path.realpath(path))).st_mode & 0o777),
-}
-json.dump(info, open("out/seen.json", "w"))
-"""
-    + WRITES_ACCEPTED
-)
-
-
-def cached(server: StandIn, name: str, content: bytes, path: str) -> dict[str, Any]:
-    return a_file(server, name, content, cached=True) | {"path": path}
-
-
-def test_a_cached_file_is_fetched_once_into_the_cache_and_linked_into_an_item(
-    step: Step, server: StandIn, tmp_path: Path, work: Path
-) -> None:
-    cache = tmp_path / "cache"
-    entry = cached(server, "train", b"1,2,3\n", "cache/Wq81/train.csv")
-    inputs = {"schema_version": 6, "inputs": {"data": {"file": "cache/Wq81/train.csv"}}}
-
-    assert step(CACHED_READ, files=[entry], inputs=inputs) == 0
-    seen = json.loads(server.put["out/seen.json"])
-    assert seen["content"] == "1,2,3\n"
-    step_folder = Path(seen["real"]).parent.parent
-    assert step_folder.parent == (cache / "items").resolve()
-    assert step_folder.name.startswith("step-")
-    assert seen["links"] == 2
-    assert seen["mode"] == "0o555"
-    digest = entry["sha256"]
-    assert (cache / "objects" / digest).read_bytes() == b"1,2,3\n"
-    assert list((cache / "items").iterdir()) == []
-
-    assert step(CACHED_READ, files=[entry], inputs=inputs) == 0
-    assert server.calls("GET", "/files/train") == 1
-
-
-def test_the_step_folder_is_held_by_its_lock_for_the_steps_life(
-    step: Step, server: StandIn, tmp_path: Path
-) -> None:
-    entry = cached(server, "train", b"x", "cache/Wq81/n")
-    inputs = {"schema_version": 6, "inputs": {"data": {"file": "cache/Wq81/n"}}}
-    source = f"""
-    import fcntl, json, os, glob
-    locks = glob.glob({str(tmp_path / "cache" / "items" / "*.lock")!r})
-    held = []
-    for lock in locks:
-        with open(lock) as f:
-            try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held.append(False)
-            except BlockingIOError:
-                held.append(True)
-    os.makedirs("out")
-    json.dump(held, open("out/held.json", "w"))
-    open("outputs.json", "w").write({ACCEPTED!r})
-    """
-
-    assert step(source, files=[entry], inputs=inputs) == 0
-    assert json.loads(server.put["out/held.json"]) == [True]
-
-
-def test_a_step_folder_whose_lock_no_one_holds_is_swept(
-    step: Step, server: StandIn, tmp_path: Path
-) -> None:
-    items = tmp_path / "cache" / "items"
-    items.mkdir()
-    for name in ("step-gone", "step-live"):
-        (items / name / "r1").mkdir(parents=True)
-        (items / name / "r1" / "f").write_text("held")
-        (items / name / "r1").chmod(0o555)
-        (items / f"{name}.lock").touch()
-    live = os.open(items / "step-live.lock", os.O_RDONLY)
-    fcntl.flock(live, fcntl.LOCK_EX)
-    entry = cached(server, "train", b"x", "cache/Wq81/n")
-    try:
-        assert step(files=[entry]) == 0
-        assert sorted(p.name for p in items.iterdir()) == [
-            "step-live",
-            "step-live.lock",
-        ]
-    finally:
-        os.close(live)
-
-
-def test_a_name_is_fetched_once_while_another_step_holds_its_lock(
-    server: StandIn, tmp_path: Path, work: Path
-) -> None:
-    cache = tmp_path / "cache"
-    entry = cached(server, "train", b"fetched elsewhere", "cache/Wq81/n")
-    store = unicon_step.Cache(cache)
-    door = unicon_step.Door(server.door, TOKEN)
-    held = unicon_step.take_lock(cache / "locks" / entry["sha256"])
-    target = store.folder / "Wq81" / "n"
-    placing = threading.Thread(target=store.place, args=(door, entry, target))
-    placing.start()
-    time.sleep(0.3)
-    assert placing.is_alive()
-    (cache / "objects" / entry["sha256"]).write_bytes(b"fetched elsewhere")
-    os.close(held)
-    placing.join(timeout=10)
-
-    assert target.read_bytes() == b"fetched elsewhere"
-    assert server.calls("GET", "/files/train") == 0
-
-
-@pytest.mark.parametrize("found", [b"tampered", b"", None])
-def test_a_cached_object_not_its_names_is_fetched_again_before_it_is_linked(
-    server: StandIn, tmp_path: Path, work: Path, found: bytes | None
-) -> None:
-    cache = tmp_path / "cache"
-    entry = cached(server, "train", b"the real answer", "cache/Wq81/n")
-    store = unicon_step.Cache(cache)
-    door = unicon_step.Door(server.door, TOKEN)
-    object_ = cache / "objects" / entry["sha256"]
-    if found is None:
-        object_.symlink_to(tmp_path / "elsewhere")
-        (tmp_path / "elsewhere").write_bytes(b"the real answer")
-    else:
-        object_.write_bytes(found)
-        object_.chmod(0o444)
-    target = store.folder / "Wq81" / "n"
-
-    store.place(door, entry, target)
-
-    assert target.read_bytes() == b"the real answer"
-    assert not object_.is_symlink()
-    assert object_.read_bytes() == b"the real answer"
-    assert object_.samefile(target)
-    assert server.calls("GET", "/files/train") == 1
-
-
-def test_past_its_cap_the_cache_removes_the_least_recently_used_it_can(
-    server: StandIn, tmp_path: Path, work: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    objects = cache / "objects"
-    for age, name in enumerate(["oldest", "linked", "fetching", "older", "newest"]):
-        (objects / name).write_bytes(b"x" * 100)
-        os.utime(objects / name, (1000 + age, 1000 + age))
-    os.link(objects / "linked", tmp_path / "held-by-an-item")
-    fetching = unicon_step.take_lock(cache / "locks" / "fetching")
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 550)
-    try:
-        unicon_step.make_room(cache, 200)
-    finally:
-        os.close(fetching)
-
-    assert sorted(p.name for p in objects.iterdir()) == ["fetching", "linked", "newest"]
-
-
-def test_a_machine_may_set_the_caches_cap(
-    server: StandIn, tmp_path: Path, work: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    (cache / "objects" / "old").write_bytes(b"x" * 100)
-    (tmp_path / "cap").write_text("150\n")
-    monkeypatch.setattr(unicon_step, "CACHE_CAP_FILE", tmp_path / "cap")
-
-    unicon_step.make_room(cache, 100)
-
-    assert list((cache / "objects").iterdir()) == []
-
-
-def test_stale_leftovers_of_killed_steps_are_swept_and_fresh_ones_kept(
-    server: StandIn, tmp_path: Path, work: Path
-) -> None:
-    cache = tmp_path / "cache"
-    items, locks, objects = cache / "items", cache / "locks", cache / "objects"
-    for folder in (items, locks, objects):
-        folder.mkdir()
-    old = time.time() - unicon_step.STALE_SECONDS - 60
-    (items / "step-old.lock-new").touch()
-    (items / "step-new.lock-new").touch()
-    for name in ("step-lockless", "step-young"):
-        (items / name / ".fetching").mkdir(parents=True)
-        (items / name / ".fetching" / "part").write_bytes(b"half a download")
-    (objects / "kept").write_bytes(b"x")
-    for name in ("kept", "orphan", "held"):
-        (locks / name).touch()
-    for path in (items / "step-old.lock-new", items / "step-lockless"):
-        os.utime(path, (old, old))
-    held = unicon_step.take_lock(locks / "held")
-    try:
-        unicon_step.Cache(cache)
-    finally:
-        os.close(held)
-
-    left = sorted(p.name for p in items.iterdir())
-    assert "step-old.lock-new" not in left
-    assert "step-lockless" not in left
-    assert {"step-new.lock-new", "step-young"} <= set(left)
-    assert sorted(p.name for p in locks.iterdir()) == [
-        "evict",
-        "held",
-        "kept",
-        "store.lock",
-    ]
-
-
-KEYS = {name: hashlib.sha256(name.encode()).hexdigest() for name in "abcdef"}
-
-
-def a_program(cache: Path, name: str, age: int, size: int = 100) -> Path:
-    """A compiled program's folder in the cache, as exec stores one, last
-    used `age` seconds after the epoch's thousandth."""
-    folder = cache / "programs" / KEYS[name]
-    folder.mkdir(parents=True)
-    (folder / "program").write_bytes(b"x" * (size - 2))
-    (folder / "program").chmod(0o444)
-    (folder / "result.json").write_bytes(b"{}")
-    os.utime(folder, (1000 + age, 1000 + age))
-    return folder
-
-
-def test_past_its_cap_compiled_programs_go_by_last_use_with_the_objects(
-    server: StandIn, tmp_path: Path, work: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """One cap and one order for both: the oldest goes first, whichever it
-    is, and a program a step is compiling or reading stays."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    for age, name in [(0, "oldest"), (3, "newer")]:
-        (cache / "objects" / name).write_bytes(b"x" * 100)
-        os.utime(cache / "objects" / name, (1000 + age, 1000 + age))
-    a_program(cache, "a", age=1)
-    a_program(cache, "b", age=2)
-    a_program(cache, "c", age=4)
-    held = unicon_step.take_lock(cache / "locks" / f"programs-{KEYS['b']}.lock")
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 200)
-    try:
-        unicon_step.make_room(cache, 0)
-    finally:
-        os.close(held)
-
-    assert list((cache / "objects").iterdir()) == []
-    assert sorted(p.name for p in (cache / "programs").iterdir()) == sorted(
-        [KEYS["b"], KEYS["c"]]
-    )
-    assert not (cache / "locks" / f"programs-{KEYS['a']}.lock").exists()
-
-
-def test_objects_and_programs_go_oldest_first_and_only_until_the_cache_fits(
-    server: StandIn, tmp_path: Path, work: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Objects and compiled programs share one order by last use. An object
-    an item links or a step holds stays, as does a program a step holds,
-    and eviction stops as soon as what is asked for fits, leaving the
-    newest whatever it is."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    objects = cache / "objects"
-    for age, name in [(0, "oldest"), (1, "linked"), (3, "held"), (6, "newest")]:
-        (objects / name).write_bytes(b"x" * 100)
-        os.utime(objects / name, (1000 + age, 1000 + age))
-    os.link(objects / "linked", tmp_path / "held-by-an-item")
-    for age, name in [(2, "a"), (4, "b"), (5, "c")]:
-        a_program(cache, name, age=age)
-    holding = [
-        unicon_step.take_lock(cache / "locks" / "held"),
-        unicon_step.take_lock(cache / "locks" / f"programs-{KEYS['b']}.lock"),
-    ]
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 450)
-    try:
-        unicon_step.make_room(cache, 0)
-    finally:
-        for held in holding:
-            os.close(held)
-
-    assert sorted(p.name for p in objects.iterdir()) == ["held", "linked", "newest"]
-    assert [p.name for p in (cache / "programs").iterdir()] == [KEYS["b"]]
-
-
-def test_eviction_goes_on_past_the_cap_while_the_shared_disk_is_short(
-    tmp_path: Path, work: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The cap is the org's, the disk every org's: an org within its cap
-    still evicts, oldest first, while less than a tenth of the disk is
-    free, and stops once it is (#287)."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    objects = cache / "objects"
-    for age in range(4):
-        (objects / f"object-{age}").write_bytes(b"x" * 100)
-        os.utime(objects / f"object-{age}", (1000 + age, 1000 + age))
-
-    def statvfs(path: Path) -> os.statvfs_result:
-        held = sum(found.stat().st_size for found in objects.iterdir())
-        free = 1000 - 520 - held
-        return os.statvfs_result((1, 1, 1000, free, free, 0, 0, 0, 0, 255))
-
-    monkeypatch.setattr(unicon_step, "disk_short", DISK_SHORT)
-    monkeypatch.setattr(os, "statvfs", statvfs)
-    unicon_step.make_room(cache, 0)
-    assert sorted(path.name for path in objects.iterdir()) == [
-        "object-1",
-        "object-2",
-        "object-3",
-    ]
-    unicon_step.make_room(cache, 0)
-    assert len(list(objects.iterdir())) == 3
-
-
-def test_a_folder_a_killed_step_was_compiling_into_is_swept(
-    server: StandIn, tmp_path: Path, work: Path
-) -> None:
-    """`<key>.<anything>` is a compile in progress: swept once stale and its
-    lock free, kept while young or held. A stored program stays, however
-    old."""
-    cache = tmp_path / "cache"
-    programs = cache / "programs"
-    programs.mkdir()
-    for name in ("a", "b", "c"):
-        (programs / f"{KEYS[name]}.tmp1").mkdir()
-        (programs / f"{KEYS[name]}.tmp1" / "program").write_bytes(b"half")
-    (programs / "stray").write_bytes(b"?")
-    stored = a_program(cache, "d", age=0)
-    old = time.time() - unicon_step.STALE_SECONDS - 60
-    for path in (
-        programs / f"{KEYS['a']}.tmp1",
-        programs / f"{KEYS['b']}.tmp1",
-        programs / "stray",
-    ):
-        os.utime(path, (old, old))
-    for name in ("items", "locks"):
-        (cache / name).mkdir()
-    held = unicon_step.take_lock(cache / "locks" / f"programs-{KEYS['b']}.lock")
-    try:
-        unicon_step.sweep(cache)
-    finally:
-        os.close(held)
-
-    assert sorted(p.name for p in programs.iterdir()) == sorted(
-        [f"{KEYS['b']}.tmp1", f"{KEYS['c']}.tmp1", stored.name]
-    )
-
-
-@pytest.mark.parametrize(("uid", "tidied"), [(0, True), (1000, False)])
-def test_a_step_given_the_cache_and_no_cached_files_tidies_it_as_root(
-    step: Step,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    uid: int,
-    tidied: bool,
-) -> None:
-    """exec stores what it compiles without the wrapper, so a step that
-    fetches nothing into the cache still holds it to the cap; one not run
-    as root cannot write it and leaves it as it is."""
-    cache = tmp_path / "cache"
-    a_program(cache, "a", age=0)
-    a_program(cache, "b", age=1)
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 150)
-    monkeypatch.setattr(os, "geteuid", lambda: uid)
-
-    assert step() == 0
-
-    left = sorted(p.name for p in (cache / "programs").iterdir())
-    assert left == ([KEYS["b"]] if tidied else sorted([KEYS["a"], KEYS["b"]]))
-
-
-def test_cached_files_without_a_cache_volume_are_refused(
-    step: Step, server: StandIn, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(unicon_step, "mounted", lambda path: False)
-    entry = cached(server, "train", b"x", "cache/Wq81/n")
-
-    assert step(files=[entry]) == 1
-    assert "no /cache volume" in server.outputs()["error"]
-
-
-# Fetching, the door and the links.
-
-
-@pytest.mark.parametrize("ways", [["chunked"], ["reset"], ["short"], ["reset"] * 3])
-def test_a_download_cut_off_midway_is_fetched_again_from_its_start(
-    step: Step, server: StandIn, work: Path, ways: list[str]
-) -> None:
-    content = b"0123456789" * 1000
-    server.cuts["/files/Xa9"] = list(ways)
-
-    assert step(files=[a_file(server, "Xa9", content)]) == 0
-    assert (work / "in" / "Xa9").read_bytes() == content
-    assert server.calls("GET", "/files/Xa9") == len(ways) + 1
-
-
-def test_a_download_cut_off_every_time_names_the_file_never_its_link(
-    step: Step, server: StandIn, work: Path
-) -> None:
-    server.cuts["/files/Xa9"] = ["chunked", "reset", "short", "chunked"]
-
-    assert step(files=[a_file(server, "Xa9", b"0123456789" * 1000)]) == 1
-    error = server.outputs()["error"]
-    assert error.startswith("the file for in/Xa9: ")
-    assert server.base not in error and "/files/" not in error
-    assert not (work / "in" / "Xa9").exists()
-
-
-def test_a_missing_file_names_the_file_never_its_link(
-    step: Step, server: StandIn
-) -> None:
-    entry = a_file(server, "Xa9", b"x") | {"url": server.link("gone") + "?sig=s3cr3t"}
-
-    assert step(files=[entry]) == 1
-    error = server.outputs()["error"]
-    assert error == "the file for in/Xa9: GET answered 404"
-
-
-def test_a_job_cut_off_midway_is_asked_for_again(step: Step, server: StandIn) -> None:
-    server.cuts["/door"] = ["chunked", "reset"]
-
-    assert step() == 0
-    assert server.calls("GET", "/door") == 3
-
-
-def test_the_door_is_sent_json_and_the_store_bytes(step: Step, server: StandIn) -> None:
-    assert (
-        step(WRITES_ACCEPTED + "\nimport os; os.makedirs('out'); open('out/x', 'w')")
-        == 0
-    )
-
-    kinds = {(s.method, s.path.split("?")[0], s.kind) for s in server.seen}
-    assert kinds == {
-        ("GET", "/door", None),
-        ("POST", "/door/uploads", "application/json"),
-        ("POST", "/door/done", "application/json"),
-        ("PUT", "/put/outputs.json", "application/octet-stream"),
-        ("PUT", "/put/out/x", "application/octet-stream"),
-    }
-
-
-def test_a_redirect_is_refused_and_never_followed(step: Step, server: StandIn) -> None:
-    with stand_in() as elsewhere:
-        server.moved["/files/Xa9"] = elsewhere.link("Xa9")
-        elsewhere.files["Xa9"] = b"x"
-
-        assert step(files=[a_file(server, "Xa9", b"x")]) == 1
-        assert server.outputs()["error"] == "the file for in/Xa9: GET answered 302"
-
-        server.moved = {"/door/done": f"{elsewhere.door}/done"}
-        assert step() == 2
-
-        assert elsewhere.seen == []
-
-
-def test_no_proxy_is_used(
-    step: Step, server: StandIn, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    with stand_in() as proxy:
-        for name in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
-            monkeypatch.setenv(name, proxy.base)
-        monkeypatch.delenv("no_proxy", raising=False)
-        monkeypatch.delenv("NO_PROXY", raising=False)
-
-        assert step() == 0
-        assert proxy.seen == []
-
-
-@pytest.mark.parametrize(
-    ("url", "under"),
+    ("outcome", "compared"),
     [
-        ("http://forge:8080/step/7", True),
-        ("http://forge:8080/step/7/uploads", True),
-        ("http://FORGE:8080/step/7/done", True),
-        ("http://forge:8080/step/70", False),
-        ("http://forge:8080/step/7/../8/done", False),
-        ("http://forge:8080/step/7/./done", False),
-        ("http://forge:8080/step/7/%2e%2e/8", False),
-        ("http://forge:8080/step/7/%2E%2E%2F8", False),
-        ("http://forge:8080/step/7/..%2f8", False),
-        ("http://forge:8080/step/7/..%5c8", False),
-        ("http://forge:8080/step/7\\..\\8", False),
-        ("https://forge:8080/step/7/done", False),
-        ("http://forge:8081/step/7/done", False),
-        ("http://forge/step/7/done", False),
-        ("http://forge.evil:8080/step/7/done", False),
-        ("http://forge:8080@evil:8080/step/7/done", False),
-        ("http://user@forge:8080/step/7/done", False),
-        ("http://forge:99999/step/7", False),
+        ("accepted", True),
+        ("accepted", True),
+        ("runtime_error", False),
+        ("time_limit", False),
+    ],
+    ids=["accepted", "wrong_answer", "runtime_error", "time_limit"],
+)
+def test_the_four_outcomes_reach_compare_only_when_solution_accepted(
+    work: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, compared: bool
+) -> None:
+    """A wrong answer is a run solution accepted and compare judges; a crash
+    or a run out of time stops the run at solution."""
+    prepared(monkeypatch, "solution")
+    solved("solution", {RUN: outcome})
+
+    found = prepared(monkeypatch, "compare")
+
+    assert found["skipped"] is not compared
+    assert found["output"] == (["limit=60"] if compared else ["skip=true"])
+    assert "outputs" not in found
+
+
+def test_the_early_runs_go_first_each_with_its_own_files(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs = three_runs()
+
+    found = prepared(monkeypatch, "solution", inputs, runs=THREE, early=["r3"])
+
+    assert runs_of(found) == ["r3", "r1", "r2"]
+    stdin = [each["inputs"]["stdin"] for each in found["inputs"]["batch"]]
+    assert stdin == [{"file": f"in/task/{n}.in"} for n in (3, 1, 2)]
+    assert (
+        runs_of(prepared(monkeypatch, "solution", inputs, runs=THREE, early=[]))
+        == THREE
+    )
+
+
+def test_a_run_an_earlier_step_stopped_is_left_out(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs = three_runs()
+    solved("solution", {"r1": "accepted", "r3": "runtime_error", "r2": "accepted"})
+
+    found = prepared(monkeypatch, "compare", inputs, runs=THREE, early=["r1", "r3"])
+
+    assert runs_of(found) == ["r1", "r2"]
+    later = found["inputs"]["batch"][1]["inputs"]["files"]["files"]
+    assert later == {
+        "answer": {"file": "in/task/2.ans"},
+        "output": {"file": "in/art/out-solution/out/3/output"},
+    }
+
+
+def test_a_compile_error_stops_every_run(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs = three_runs()
+    log = {"outcome": "compile_error", "log": "main.py:1: SyntaxError"}
+    ran("solution", {"batch": [{"run": r, "outputs": log} for r in THREE]}, {})
+
+    found = prepared(monkeypatch, "compare", inputs, runs=THREE)
+
+    assert found["output"] == ["skip=true"] and found["skipped"]
+    assert "inputs" not in found and "outputs" not in found
+
+
+def test_a_step_after_a_left_out_step_is_left_out_too(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write("step/in/art/out-solution/skipped", "")
+
+    found = prepared(monkeypatch, "compare")
+
+    assert found["output"] == ["skip=true"] and found["skipped"]
+
+
+@pytest.mark.parametrize(
+    ("artifact", "error"),
+    [
+        ({}, "the step solution gave nothing (it crashed, or its machine was lost)"),
+        (
+            {"outputs.json": '{"schema_version": 6, "error": "boom"}'},
+            "the step solution failed, so this step reads nothing",
+        ),
     ],
 )
-def test_the_token_goes_only_under_the_door(url: str, under: bool) -> None:
-    assert unicon_step.under("http://forge:8080/step/7", url) is under
-
-
-def test_a_door_on_the_schemes_own_port_is_matched_with_or_without_it() -> None:
-    assert unicon_step.under("https://forge/step/7", "https://forge:443/step/7/done")
-    assert unicon_step.under("http://forge:80/step/7", "http://forge/step/7/done")
-
-
-def test_in_a_woodpecker_step_without_a_data_link_it_refuses_to_run(
-    tmp_path: Path,
+def test_a_step_whose_earlier_step_gave_nothing_or_failed_is_its_error(
+    work: Path, monkeypatch: pytest.MonkeyPatch, artifact: dict[str, str], error: str
 ) -> None:
-    environment = {k: v for k, v in os.environ.items() if not k.startswith("PLUGIN_")}
-    done = subprocess.run(
-        [sys.executable, unicon_step.__file__, "/bin/echo", "ran"],
-        capture_output=True,
-        text=True,
-        env=environment | {"CI": "woodpecker"},
+    Path("step/in/art/out-solution").mkdir(parents=True)
+    for name, text in artifact.items():
+        write(Path("step/in/art/out-solution", name), text)
+
+    found = prepared(monkeypatch, "compare")
+
+    assert found["output"] == ["skip=true"]
+    assert found["outputs"] == {"schema_version": 6, "error": error}
+
+
+def test_a_run_whose_part_the_submission_did_not_give_is_left_out(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    inputs = GRADE | {
+        "code": json.dumps({"entrant": "code", "part": [1, 2]}),
+        "input": json.dumps({"task": ["/1.in", "/1.in"]}),
+    }
+    write("step/in/submission/files/code/1/main.py", "print(1)\n")
+    submitted(
+        {
+            "code": {"parts": {"1": {"files": ["files/code/1/main.py"]}}},
+            "language": {"value": "python"},
+        }
     )
-    assert done.returncode == 2
-    assert "ran" not in done.stdout
+
+    found = prepared(
+        monkeypatch, "solution", inputs, runs=["part-1", "part-2"], early=[]
+    )
+
+    (only,) = found["inputs"]["batch"]
+    assert only["run"] == "part-1"
+    assert only["inputs"]["source"] == {"folder": "in/submission/files/code/1"}
 
 
-# Secrets and masking.
+def test_a_task_path_leaving_the_task_is_refused_and_never_logged(
+    work: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    inputs = GRADE | {"input": json.dumps({"task": ["/../submission/submission.json"]})}
+
+    found = prepared(monkeypatch, "solution", inputs)
+
+    assert found["outputs"]["error"] == "a path leaves step/in/task"
+    logged = capsys.readouterr()
+    assert "submission.json" not in logged.out + logged.err
 
 
 @pytest.mark.parametrize(
-    "name", ["data_token", "data_url", "mode", "Model_key", "model-key", "1key", ""]
+    ("given", "read"),
+    [
+        ({"time_limit": '"2.5"'}, {"time_limit": 2.5}),
+        ({"language": '"python"'}, {"language": "python"}),
+        ({"memory_limit": '"1e3"'}, {"memory_limit": 1000.0}),
+    ],
 )
-def test_a_secret_name_that_is_not_a_secret_settings_is_refused(
-    step: Step, server: StandIn, monkeypatch: pytest.MonkeyPatch, name: str
-) -> None:
-    monkeypatch.setenv("PLUGIN_MODEL-KEY", SECRET)
-    inputs = {"schema_version": 6, "inputs": {"k": {"secret": name}}}
-
-    assert step(inputs=inputs, secrets=[name]) == 1
-    error = server.outputs()["error"]
-    assert error == f"the job names the secret setting {name!r}"
-    assert TOKEN not in json.dumps(server.put["outputs.json"].decode())
-
-
-@pytest.mark.parametrize("value", ["", "short12"])
-def test_a_secret_too_short_to_mask_is_refused(
-    step: Step, server: StandIn, monkeypatch: pytest.MonkeyPatch, value: str
-) -> None:
-    monkeypatch.setenv("PLUGIN_MODEL_KEY", value)
-
-    assert step(secrets=["model_key"]) == 1
-    assert "shorter than 8 characters" in server.outputs()["error"]
-
-
-def test_a_secret_split_across_a_long_lines_reads_is_masked(
-    step: Step,
-    server: StandIn,
+def test_a_value_passed_as_text_is_read_as_its_ports_type(
+    work: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    given: dict[str, str],
+    read: dict[str, Any],
 ) -> None:
-    monkeypatch.setenv("PLUGIN_MODEL_KEY", SECRET)
-    source = (
-        f"""
-    import sys
-    for before in (65536 - 5, 65536 * 2 - 9, 3):
-        sys.stdout.write("é" * 2 + "a" * (before - 4) + {SECRET!r} + "b" * 70000)
-        sys.stdout.write("\\n")
-    sys.stdout.write("end " + {SECRET!r})
-    sys.stdout.flush()
-    """
-        + WRITES_ACCEPTED
-    )
+    found = prepared(monkeypatch, "solution", GRADE | given)
 
-    assert step(source, secrets=["model_key"]) == 0
-
-    printed = capsys.readouterr().out
-    assert SECRET not in printed
-    assert printed.count("***") == 4
-    lines = printed.split("\n")
-    assert lines[0].startswith("éé") and lines[0].endswith("b" * 10)
-    assert "end ***" in printed
-
-
-def test_an_outcome_is_never_masked_and_a_number_holding_a_secret_is(
-    step: Step, server: StandIn, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("PLUGIN_WORD", "accepted")
-    monkeypatch.setenv("PLUGIN_PIN", "31415926535")
-    text = (
-        '{"schema_version": 6, "outputs": {"outcome": "accepted", '
-        '"note": "accepted", "n": 31415926535, "m": 7}}'
-    )
-
-    assert (
-        step(f"open('outputs.json', 'w').write({text!r})", secrets=["word", "pin"]) == 0
-    )
-    uploaded = server.put["outputs.json"].decode()
-    assert '"outcome":"accepted"' in uploaded
-    assert '"note":"***"' in uploaded
-    assert '"n":"***"' in uploaded
-    assert '"m":7' in uploaded
-
-
-# The outcome and the outputs.
-
-
-def test_a_missing_outcome_is_not_accepted(step: Step, server: StandIn) -> None:
-    source = (
-        "open('outputs.json', 'w').write('{\"schema_version\": 6, \"outputs\": {}}')"
-    )
-
-    assert step(source) == 1
-    assert step(source, fail_on_non_accepted=False) == 0
-    batch = (
-        "import json; json.dump({'schema_version': 6, 'batch': [{'run': 'r1', "
-        "'outputs': {'outcome': 'accepted'}}, {'run': 'r2'}]}, "
-        "open('outputs.json', 'w'))"
-    )
-    assert step(batch) == 1
-
-
-def test_outputs_written_as_a_link_are_refused_and_its_target_left_alone(
-    step: Step, server: StandIn, tmp_path: Path
-) -> None:
-    target = tmp_path / "elsewhere.json"
-    target.write_text(ACCEPTED)
-    source = f"import os; os.symlink({str(target)!r}, 'outputs.json')"
-
-    assert step(source) == 1
-    assert (
-        server.outputs()["error"] == "the primitive's outputs.json is not a plain file"
-    )
-    assert target.read_text() == ACCEPTED
-
-
-def test_only_plain_files_under_out_are_uploaded(
-    step: Step, server: StandIn, tmp_path: Path
-) -> None:
-    (tmp_path / "secret").write_text("not the primitive's")
-    source = (
-        WRITES_ACCEPTED
-        + f"""
-import os
-import platform
-os.makedirs("out/d")
-open("out/d/plain", "w").write("p")
-os.symlink({str(tmp_path / "secret")!r}, "out/link")
-os.mkfifo("out/pipe")
-"""
-    )
-
-    assert step(source) == 0
-    assert set(server.put) == {"outputs.json", "out/d/plain"}
-
-
-# Done, once, and what the wrapper refuses to start without.
-
-
-@pytest.mark.parametrize("way", ["reset", "short", "chunked"])
-def test_done_taken_though_its_answer_was_cut_is_done(
-    step: Step, server: StandIn, way: str
-) -> None:
-    """The door took done, which ended the token, and the answer was cut:
-    asked again, the door answers 401, which is done taken."""
-    server.cuts["/door/done"] = [way]
-
-    assert step() == 0
-    assert server.calls("POST", "/door/done") == 2
-
-
-def test_done_refused_at_the_first_ask_is_not_done(step: Step, server: StandIn) -> None:
-    server.done_code = 401
-
-    assert step() == 2
-    assert server.calls("POST", "/door/done") == 1
-
-
-def test_the_end_of_the_pipeline_taken_though_its_answer_was_cut_is_done(
-    server: StandIn, work: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("PLUGIN_DATA_URL", f"{server.door}/ended")
-    monkeypatch.setenv("PLUGIN_DATA_TOKEN", TOKEN)
-    monkeypatch.setenv("PLUGIN_MODE", "report")
-    server.cuts["/door/ended"] = ["reset"]
-
-    assert unicon_step.main(["unicon-step"]) == 0
-    assert server.calls("POST", "/door/ended") == 2
-
-
-def test_a_file_that_cannot_be_written_is_not_fetched_again(
-    server: StandIn, tmp_path: Path
-) -> None:
-    folder = tmp_path / "in"
-    folder.mkdir()
-    folder.chmod(0o555)
-    door = unicon_step.Door(server.door, TOKEN)
-    entry = a_file(server, "Xa9", b"x")
-    try:
-        with pytest.raises(unicon_step.StepError) as raised:
-            unicon_step.download(door, entry, folder / "Xa9")
-    finally:
-        folder.chmod(0o755)
-    assert str(raised.value) == "could not write the file for in/Xa9: Permission denied"
-    assert server.calls("GET", "/files/Xa9") == 0
-
-
-def test_a_write_that_fails_midway_is_not_fetched_again(
-    server: StandIn, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    door = unicon_step.Door(server.door, TOKEN)
-    entry = a_file(server, "Xa9", b"x" * 100)
-    target = tmp_path / "Xa9"
-    real = Path.open
-
-    class Full:
-        def __init__(self, stream: Any) -> None:
-            self.stream = stream
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(self.stream, name)
-
-        def __enter__(self) -> Full:
-            return self
-
-        def __exit__(self, *exc: object) -> None:
-            self.stream.close()
-
-        def write(self, data: bytes) -> int:
-            raise OSError(28, "No space left on device")
-
-    monkeypatch.setattr(Path, "open", lambda self, *a, **k: Full(real(self, *a, **k)))
-    with pytest.raises(unicon_step.StepError) as raised:
-        unicon_step.download(door, entry, target)
-    assert str(raised.value) == (
-        "could not write the file for in/Xa9: No space left on device"
-    )
-    assert server.calls("GET", "/files/Xa9") == 1
-    assert not target.exists()
-
-
-def test_an_object_linked_while_its_lock_was_awaited_is_kept(
-    server: StandIn, tmp_path: Path, work: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """make_room listed the object unlinked; by the time it held the lock,
-    another step had linked it into an item, so it stays."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    (cache / "objects" / "taken").write_bytes(b"x" * 100)
-    real = unicon_step.take_lock
-
-    def linked_meanwhile(path: Path, wait: bool = True, create: bool = True) -> int:
-        if path.name == "taken":
-            os.link(cache / "objects" / "taken", tmp_path / "an-item-holds-it")
-        return real(path, wait, create)
-
-    monkeypatch.setattr(unicon_step, "take_lock", linked_meanwhile)
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 50)
-    unicon_step.make_room(cache, 10)
-
-    assert (cache / "objects" / "taken").exists()
-
-
-def test_in_a_woodpecker_step_it_must_be_the_first_process(
-    step: Step, server: StandIn, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Under CI=woodpecker the wrapper must be pid 1, or what a primitive
-    leaves running would outlive it unseen: it refuses before the job."""
-    monkeypatch.setenv("CI", "woodpecker")
-
-    assert step() == 2
-    assert server.seen == []
+    inputs = found["inputs"]["batch"][0]["inputs"]
+    assert {name: inputs[name] for name in read} == read
 
 
 @pytest.mark.parametrize(
-    ("machine", "expected"),
-    [("x86_64", ["linux-64"]), ("aarch64", ["linux-aarch64"]), ("riscv64", [])],
+    ("given", "error"),
+    [
+        ({"time_limit": '"two"'}, "the port time_limit is not given a number"),
+        ({"time_limit": '"true"'}, "the port time_limit is not given a number"),
+        ({"input": '"1.in"'}, "the port stdin is given a value, not a file"),
+    ],
 )
-def test_the_job_request_names_only_the_machine_platform(
-    step: Step,
-    server: StandIn,
-    monkeypatch: pytest.MonkeyPatch,
-    machine: str,
-    expected: list[str],
+def test_a_value_not_of_its_ports_type_is_the_steps_error(
+    work: Path, monkeypatch: pytest.MonkeyPatch, given: dict[str, str], error: str
 ) -> None:
-    """A machine of no platform the wrapper knows names none, and still runs
-    a step given no environment, which needs none."""
-    monkeypatch.setattr(platform, "machine", lambda: machine)
-    assert step() == 0
-    assert server.platforms == expected
+    found = prepared(monkeypatch, "solution", GRADE | given)
+
+    assert found["outputs"]["error"] == error
 
 
-LINE = hashlib.sha256(b"toolchain").hexdigest()
-ENVS = {name: f"{key}-{LINE}" for name, key in KEYS.items()}
-"""Environment folder names as exec 4 gives them: a lock's fingerprint and
-the toolchain line of the exec that assembled it."""
+def test_the_environment_file_holds_the_lock_for_this_machine_and_its_pieces_links(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each piece of every language locked for this machine is named by its
+    SHA-256 at the job's Forgejo, as a large file of the platform's public
+    package store; none of another machine's."""
+    here = unicon_step.PLATFORMS[platform.machine().lower()]
+    monkeypatch.setenv("GITHUB_SERVER_URL", "http://forge.test:3000")
+    conda, wheel, jar, npm, other = (character * 64 for character in "abcde")
+
+    def piece(digest: str) -> dict[str, Any]:
+        return {"sha256": digest, "size": 1}
+
+    python = {
+        "fingerprint": "f" * 64,
+        "conda": [piece(conda)],
+        "pypi": [piece(wheel)],
+        "maven": [],
+        "npm": [],
+    }
+    java = {"fingerprint": "f" * 64, "conda": [piece(conda)], "pypi": []}
+    java |= {"maven": [piece(jar)], "npm": [piece(npm)]}
+    lock = {
+        "version": 3,
+        "prefix": "/env",
+        "platforms": {
+            here: {"python": python, "java": java},
+            "other": {"python": python | {"conda": [piece(other)]}},
+        },
+    }
+    write("step/in/task/lock.json", json.dumps(lock))
+
+    found = prepared(
+        monkeypatch, "solution", GRADE | {"environment": '{"task": "/lock.json"}'}
+    )
+
+    environment = found["inputs"]["batch"][0]["inputs"]["environment"]
+    store = "http://forge.test:3000/unicon/packages.git/info/lfs/objects"
+    assert json.loads(Path("step", environment["file"]).read_text()) == {
+        "version": 3,
+        "prefix": "/env",
+        "platform": here,
+        "languages": {"python": python, "java": java},
+        "pieces": {each: f"{store}/{each}" for each in (conda, wheel, jar, npm)},
+    }
 
 
-def an_entry(cache: Path, name: str, size: int = 1000) -> Path:
-    """A store entry, `conda/<name>`, one file of `size` bytes."""
-    entry = cache / "store" / "conda" / name
-    entry.mkdir(parents=True)
-    (entry / "file").write_bytes(b"x" * size)
-    return entry
+# a nested workflow
 
 
-def an_environment(
-    cache: Path, name: str, age: int, entries: tuple[str, ...] = (), own: int = 0
-) -> Path:
-    """An environment's folder as exec assembles one: a hard link to the
-    file of each store entry it lists in its `ready.json`, `own` bytes of
-    its own besides that file, last used `age` seconds after the epoch's
-    thousandth."""
-    folder = cache / "envs" / ENVS[name]
-    (folder / "lib").mkdir(parents=True)
-    for entry in entries:
-        os.link(cache / "store" / "conda" / entry / "file", folder / "lib" / entry)
-    if own:
-        (folder / "lib" / "own").write_bytes(b"y" * own)
-    store = [f"conda/{entry}" for entry in entries]
-    (folder / "ready.json").write_text(json.dumps({"store": store}))
-    os.utime(folder / "ready.json", (1000 + age, 1000 + age))
-    return folder
+def test_a_nested_workflow_takes_its_inputs_and_gives_its_output_through_forgejo(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The box workflow, called by a task, calls a workflow as its step
+    `box`, here the classic one taking `box`'s `source` as its `code`: the
+    step inside reads what `box` passes it, under the prefix `box.`, and
+    `count` reads the output Forgejo hands up."""
+    outer = {"prefix": "", "code": '{"entrant": "code"}', "name": '"you"'}
+    inner = called("box-workflow", "main.yml", "box", outer)
+    assert inner["prefix"] == "box."
+    assert inner["n"] == '"3"'
+    write("step/in/workflow/count/count.py", "print('count')\n")
+
+    given = GRADE | {"prefix": inner["prefix"], "code": inner["source"]}
+    solution = prepared(monkeypatch, "solution", given)
+    solved("box.solution", {RUN: "accepted"})
+    result = '{"step": "box.solution", "output": "output"}'
+    count = prepared(
+        monkeypatch,
+        "count",
+        outer,
+        case="box-workflow",
+        needs={"box.outputs.result": result},
+    )
+
+    assert solution["inputs"]["batch"][0]["inputs"]["source"] == {
+        "folder": "in/submission/files/code"
+    }
+    assert count["inputs"]["batch"] == [
+        {
+            "run": RUN,
+            "inputs": {
+                "language": "python",
+                "source": {"folder": "in/workflow/count"},
+                "stdin": {"file": "in/art/out-box.solution/out/1/output"},
+            },
+        }
+    ]
 
 
-def own_bytes(folder: Path) -> int:
-    return unicon_step.folder_size(folder, linked=False)
+# a private copy
+
+
+def test_a_private_copy_reads_its_files_from_the_task(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shutil.rmtree("step/in/workflow")
+    write("step/in/task/workflows/classic/diff/diff.py", "print('diff')\n")
+    write("step/in/task/workflows/classic/diff/program.yaml", "reports: {score: {}}\n")
+    solved("solution", {RUN: "accepted"})
+    inputs = called("private-copy", "grade.yml", "grade", {})
+
+    found = prepared(
+        monkeypatch, "compare", inputs, case="private-copy", file="classic.yml"
+    )
+
+    given = found["inputs"]["batch"][0]["inputs"]
+    assert given["source"] == {"folder": "in/task/workflows/classic/diff"}
+    manifest = json.loads(Path("step", given["manifest"]["file"]).read_text())
+    assert manifest == {"reports": {"score": {}}}
+
+
+# a save
 
 
 @pytest.fixture
-def entries_age(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every store entry old enough to free, though each was just made."""
-    monkeypatch.setattr(unicon_step, "STALE_SECONDS", -60)
+def save(work: Path) -> Path:
+    """A save's workspace: the task's check, its workflow pinned as pin 0
+    for the builds, and no submission."""
+    shutil.rmtree("step/in/submission")
+    write("step/in/task/checks/good/main.py", "print(2)\n")
+    shutil.copytree("step/in/workflow", "step/in/pins/0")
+    return work
 
 
-def test_two_folders_listing_one_entry_count_it_once_and_keep_it(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entries_age: None
+def test_a_build_reads_its_pinned_workflow(
+    save: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A folder counts only its own files, so an entry two folders link is
-    counted once, and evicting one of them leaves the entry to the other
-    (#574)."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    an_entry(cache, "python")
-    older = an_environment(cache, "a", age=0, entries=("python",))
-    newer = an_environment(cache, "b", age=1, entries=("python",))
-    assert own_bytes(older) == (older / "ready.json").stat().st_size
-    total = 1000 + own_bytes(older) + own_bytes(newer)
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", total)
-    unicon_step.make_room(cache, 0)
-    assert older.exists() and newer.exists()
-
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", total - 1)
-    unicon_step.make_room(cache, 0)
-    assert not older.exists() and newer.exists()
-    assert (cache / "store/conda/python/file").stat().st_nlink == 2
-
-
-def test_the_last_folder_listing_an_entry_frees_it_and_eviction_stops_once_it_fits(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entries_age: None
-) -> None:
-    """Evicting a folder gives back its own bytes and those of each entry
-    it held the last listing of, in the same call, so `make_room` stops
-    there and leaves the newest folder (#574)."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    for name in ("python", "numpy", "gcc"):
-        an_entry(cache, name)
-    oldest = an_environment(cache, "a", age=0, entries=("python",), own=10)
-    older = an_environment(cache, "b", age=1, entries=("python", "numpy"), own=10)
-    newest = an_environment(cache, "c", age=2, entries=("gcc",), own=10)
-    total = 3000 + sum(own_bytes(folder) for folder in (oldest, older, newest))
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", total - own_bytes(oldest) - 1)
-    unicon_step.make_room(cache, 0)
-
-    assert not oldest.exists() and not older.exists() and newest.exists()
-    assert sorted(p.name for p in (cache / "store/conda").iterdir()) == ["gcc"]
-
-
-def test_an_entry_no_folder_lists_goes_before_any_folder(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entries_age: None
-) -> None:
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    an_entry(cache, "python")
-    an_entry(cache, "left")
-    folder = an_environment(cache, "a", age=0, entries=("python",))
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 1000 + own_bytes(folder))
-    unicon_step.make_room(cache, 0)
-
-    assert folder.exists()
-    assert [p.name for p in (cache / "store/conda").iterdir()] == ["python"]
-
-
-def test_a_folder_a_step_holds_is_never_evicted_nor_the_entries_it_lists(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entries_age: None
-) -> None:
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    an_entry(cache, "python")
-    folder = an_environment(cache, "a", age=0, entries=("python",))
-    held = os.open(
-        cache / "locks" / f"envs-{folder.name}.lock", os.O_CREAT | os.O_RDONLY, 0o600
+    found = prepared(
+        monkeypatch, "build-compare", {}, case="check-task", file="save.yml"
     )
-    fcntl.flock(held, fcntl.LOCK_SH)
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 0)
-    try:
-        unicon_step.make_room(cache, 0)
-        assert folder.exists() and (cache / "store/conda/python").exists()
-    finally:
-        os.close(held)
-    unicon_step.make_room(cache, 0)
-    assert not folder.exists() and not (cache / "store/conda/python").exists()
+
+    assert found["inputs"] == {
+        "schema_version": 6,
+        "inputs": {"language": "python", "source": {"folder": "in/pins/0/diff"}},
+    }
 
 
-def test_no_entry_is_freed_while_an_assembly_holds_the_store(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entries_age: None
+def test_a_check_takes_its_submission_from_the_task(
+    save: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """exec holds locks/store.lock shared while it assembles, when an entry
-    it has just unpacked is listed nowhere yet: eviction then frees no
-    entry and counts a folder's own bytes only, and a later call frees what
-    the evicted folders left (#574)."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    an_entry(cache, "python")
-    an_entry(cache, "unpacking")
-    folder = an_environment(cache, "a", age=0, entries=("python",))
-    assembling = os.open(cache / "locks" / "store.lock", os.O_RDONLY)
-    fcntl.flock(assembling, fcntl.LOCK_SH)
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 1000)
-    try:
-        unicon_step.make_room(cache, 0)
-        assert not folder.exists()
-        assert sorted(p.name for p in (cache / "store/conda").iterdir()) == [
-            "python",
-            "unpacking",
-        ]
-    finally:
-        os.close(assembling)
-    unicon_step.make_room(cache, 0)
-    assert len(list((cache / "store/conda").iterdir())) == 1
+    inputs = called("check-task", "save.yml", "c1", {})
+    assert inputs["prefix"] == "c1-"
+
+    solution = prepared(monkeypatch, "solution", inputs)
+    solved("c1-solution", {RUN: "accepted"})
+    compare = prepared(monkeypatch, "compare", inputs)
+
+    assert solution["inputs"]["batch"][0]["inputs"] == {
+        "language": "python",
+        "memory_limit": 256,
+        "source": {"folder": "in/task/checks/good"},
+        "stdin": {"file": "in/task/1.in"},
+        "time_limit": 2,
+    }
+    files = compare["inputs"]["batch"][0]["inputs"]["files"]["files"]
+    assert files["output"] == {"file": "in/art/out-c1-solution/out/1/output"}
 
 
-def test_a_call_that_cannot_free_the_store_does_not_chase_its_bytes(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entries_age: None
+# a value program
+
+
+@pytest.fixture
+def scoring(work: Path) -> Path:
+    """`score.yml`'s `exec-mean` job: the task with a value program, and no
+    workflow or submission."""
+    shutil.rmtree("step/in/workflow")
+    shutil.rmtree("step/in/submission")
+    write("step/in/task/programs/mean/mean.py", "print('mean')\n")
+    write(
+        "step/in/task/programs/mean/program.yaml",
+        "reports: {mean: {better: higher, at_least: 5e-1}}\n",
+    )
+    return work
+
+
+def scored(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    return prepared(monkeypatch, "exec-mean", {}, case="value-task", file="score.yml")
+
+
+def test_a_value_program_reads_its_runs_from_the_fetched_runs_file(
+    scoring: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """While an assembly holds the store's lock, an entry no folder lists
-    cannot be freed, so its bytes are left out of the count: the objects
-    and programs that fit beside it stay, the cache over its cap until a
-    later call frees the entry (#574)."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    an_entry(cache, "unpacked")
-    (cache / "objects" / "object").write_bytes(b"x" * 100)
-    a_program(cache, "a", age=0)
-    assembling = os.open(cache / "locks" / "store.lock", os.O_RDONLY)
-    fcntl.flock(assembling, fcntl.LOCK_SH)
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 300)
-    try:
-        unicon_step.make_room(cache, 0)
-    finally:
-        os.close(assembling)
-    assert (cache / "store/conda/unpacked").exists()
-    assert (cache / "objects/object").exists()
-    assert (cache / "programs" / KEYS["a"]).exists()
-    unicon_step.make_room(cache, 0)
-    assert not (cache / "store/conda/unpacked").exists()
-    assert (cache / "objects/object").exists()
-    assert (cache / "programs" / KEYS["a"]).exists()
-
-
-def test_a_young_unlisted_entry_is_not_chased_either(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An entry younger than `STALE_SECONDS` cannot be freed yet either, so
-    the objects beside it stay too."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    an_entry(cache, "young")
-    (cache / "objects" / "object").write_bytes(b"x" * 100)
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 200)
-    unicon_step.make_room(cache, 0)
-    assert (cache / "store/conda/young").exists()
-    assert (cache / "objects/object").exists()
-
-
-@pytest.mark.parametrize("kept_by", ["the store's lock", "its age"])
-def test_an_entry_a_call_cannot_free_is_given_back_with_its_last_folder(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kept_by: str
-) -> None:
-    """Evicting the last folder that lists an entry gives back the entry's
-    bytes even when this call may not free it, held by an assembly or too
-    young, so the call stops at the oldest folder rather than evict every
-    other folder and object chasing them."""
-    if kept_by == "its age":
-        monkeypatch.setattr(unicon_step, "STALE_SECONDS", 3600)
-    else:
-        monkeypatch.setattr(unicon_step, "STALE_SECONDS", -60)
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    an_entry(cache, "python", size=5000)
-    an_entry(cache, "numpy", size=5000)
-    oldest = an_environment(cache, "a", age=0, entries=("python",))
-    newer = an_environment(cache, "b", age=1, entries=("numpy",))
-    (cache / "objects" / "object").write_bytes(b"x" * 100)
-    total = 10100 + own_bytes(oldest) + own_bytes(newer)
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", total - 3000)
-    assembling = os.open(cache / "locks" / "store.lock", os.O_RDONLY)
-    if kept_by == "the store's lock":
-        fcntl.flock(assembling, fcntl.LOCK_SH)
-    try:
-        unicon_step.make_room(cache, 0)
-    finally:
-        os.close(assembling)
-
-    assert not oldest.exists() and newer.exists()
-    assert (cache / "objects/object").exists()
-    assert sorted(p.name for p in (cache / "store/conda").iterdir()) == [
-        "numpy",
-        "python",
+    entries = [
+        {"id": "other", "verdict": "accepted"},
+        {"id": RUN, "verdict": "accepted"},
     ]
+    write("step/in/art/out-fetch/runs.json", json.dumps({"runs": entries}))
+
+    found = scored(monkeypatch)
+
+    inputs = found["inputs"]["inputs"]
+    assert inputs["source"] == {"folder": "in/task/programs/mean"}
+    assert (inputs["time_limit"], inputs["memory_limit"]) == (2, 256)
+    runs = inputs["files"]["files"]["runs.json"]["file"]
+    assert json.loads(Path("step", runs).read_text()) == {"runs": [entries[1]]}
+    assert json.loads(Path("step", inputs["manifest"]["file"]).read_text()) == {
+        "reports": {"mean": {"better": "higher", "at_least": 0.5}}
+    }
 
 
-def test_an_entry_younger_than_an_hour_is_kept_though_no_folder_lists_it(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_a_value_program_with_no_results_is_its_error(
+    scoring: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    an_entry(cache, "python")
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 0)
-    unicon_step.make_room(cache, 0)
+    found = scored(monkeypatch)
 
-    assert (cache / "store/conda/python").exists()
-
-
-def test_only_entries_count_and_go_never_a_tools_bookkeeping(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entries_age: None
-) -> None:
-    """An entry is a folder in rattler's cache, in uv's `archive-v0`, in
-    `wheels/` or in `files/`, exec's read-only one of a jar or an npm
-    package; the tools' locks and pointers beside them stay."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    store = cache / "store"
-    entries = ("conda/python", "uv/archive-v0/Xa9", "wheels/" + "a" * 64)
-    for entry in (*entries, "files/" + "b" * 64):
-        (store / entry).mkdir(parents=True)
-        (store / entry / "file").write_bytes(b"x" * 100)
-    (store / "files" / ("b" * 64) / "file").chmod(0o444)
-    (store / "files" / ("b" * 64)).chmod(0o555)
-    for bookkeeping in ("conda/python.lock", "conda/.cache.lock", "uv/.lock"):
-        (store / bookkeeping).write_bytes(b"x" * 40)
-    (store / "uv/wheels-v7/path").mkdir(parents=True)
-    (store / "uv/wheels-v7/path/numpy.rev").write_bytes(b"x" * 40)
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 100)
-    unicon_step.make_room(cache, 0)
-    left = sorted(
-        str(path.relative_to(store)) for path in store.rglob("*") if path.is_file()
+    assert found["outputs"]["error"] == (
+        "no results: the grading's runs file did not arrive"
     )
-    assert len([name for name in left if name.endswith("/file")]) == 1
-    assert [name for name in left if not name.endswith("/file")] == [
-        "conda/.cache.lock",
-        "conda/python.lock",
-        "uv/.lock",
-        "uv/wheels-v7/path/numpy.rev",
-    ]
 
 
-def test_a_freed_uv_entry_takes_the_pointers_that_name_it(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entries_age: None
-) -> None:
-    """uv trusts its pointer to an unpacked wheel and fails an install
-    whose entry is gone, so freeing an entry removes each `.rev` pointer
-    naming it, and no other."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    store = cache / "store"
-    (store / "uv/archive-v0/Freed01").mkdir(parents=True)
-    (store / "uv/archive-v0/Freed01/file").write_bytes(b"x" * 100)
-    pointers = store / "uv/wheels-v7/url/f1d6"
-    (pointers / "numpy").mkdir(parents=True)
-    (pointers / "numpy/2.5.4-cp314.rev").write_bytes(b"\x93\xa7Freed01\x01")
-    (pointers / "other.rev").write_bytes(b"\x93\xa7Kept002\x01")
-    (pointers / "linked.rev").symlink_to(pointers / "numpy/2.5.4-cp314.rev")
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 50)
-    unicon_step.make_room(cache, 0)
-    assert not (store / "uv/archive-v0/Freed01").exists()
-    assert sorted(
-        str(path.relative_to(pointers)) for path in pointers.rglob("*.rev")
-    ) == ["linked.rev", "other.rev"]
+# seal
 
 
-def test_an_entry_a_killed_wrapper_was_removing_is_swept(
-    work: Path, tmp_path: Path
-) -> None:
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    aside = an_entry(cache, "python.evicting-1f2e")
-    kept = an_entry(cache, "python")
-    unicon_step.sweep(cache)
-
-    assert not aside.exists() and kept.exists()
-
-
-def test_what_a_killed_step_left_half_written_in_the_store_is_swept_once_old(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """exec's file entry under its hidden name, uv's unpacking folder and
-    exec's copy of a wheel go once older than `STALE_SECONDS`, and never
-    while a step holds the store's lock; the entries beside them stay."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    store = cache / "store"
-    digest = "a" * 64
-    left = [
-        store / "files" / f".{digest}.k2j4x9",
-        store / "uv" / ".tmpQ3zX9a",
-        store / "wheels" / digest / ".numpy.whl.p0x1",
-    ]
-    for path in left:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.parent.name == digest:
-            path.write_bytes(b"x")
-        else:
-            (path / "lib").mkdir(parents=True)
-            (path / "lib" / "file").write_bytes(b"x")
-            (path / "lib").chmod(0o555)
-    kept = [store / "files" / digest, store / "wheels" / digest / "numpy.whl"]
-    kept[0].mkdir()
-    kept[1].write_bytes(b"x")
-    (store / "uv" / ".lock").write_bytes(b"")
-
-    unicon_step.sweep(cache)
-    assert all(path.exists() for path in left)
-
-    monkeypatch.setattr(unicon_step, "STALE_SECONDS", -60)
-    assembling = os.open(
-        cache / "locks" / "store.lock", os.O_CREAT | os.O_RDONLY, 0o600
-    )
-    fcntl.flock(assembling, fcntl.LOCK_SH)
-    try:
-        unicon_step.sweep(cache)
-        assert all(path.exists() for path in left)
-    finally:
-        os.close(assembling)
-    unicon_step.sweep(cache)
-
-    assert not any(path.exists() for path in left)
-    assert all(path.exists() for path in kept)
-    assert (store / "uv" / ".lock").exists()
+@pytest.fixture
+def sealed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A step folder after its primitive: plain outputs, and a link inside
+    `in/`, which the upload never takes."""
+    monkeypatch.chdir(tmp_path)
+    write("step/in/task/1.ans", "2\n")
+    Path("step/in/task/link").symlink_to("/etc")
+    write("step/outputs.json", "{}")
+    write("step/out/1/output", "2\n")
+    return tmp_path
 
 
-def test_a_folder_under_its_new_name_is_counted_kept_and_evicted_when_old(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A folder is named by its lock's fingerprint and exec's toolchain
-    line (#572): the sweep keeps it however old, and eviction counts it and
-    takes it once it is the oldest. An exec 3 folder, named by the
-    fingerprint alone, is not counted and is swept once old."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    folder = an_environment(cache, "a", age=0, own=100)
-    os.utime(folder, (0, 0))
-    unnamed = cache / "envs" / KEYS["b"]
-    unnamed.mkdir()
-    (unnamed / "ready.json").write_text("{}")
-    os.utime(unnamed, (0, 0))
-    unicon_step.sweep(cache)
-    assert folder.exists() and not unnamed.exists()
-    found = unicon_step.stored(cache, unicon_step.Store(cache, True))
-    assert [(age, size) for age, size, _ in found] == [(1000, own_bytes(folder))]
-
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 0)
-    unicon_step.make_room(cache, 0)
-    assert not folder.exists()
+def test_seal_passes_plain_files_and_folders(sealed: Path) -> None:
+    assert unicon_step.main(["unicon-step", "seal"]) == 0
 
 
-def test_a_folder_a_killed_assembly_left_is_swept_only_under_its_lock(
-    work: Path, tmp_path: Path
-) -> None:
-    """`<fingerprint>-<toolchain>.<anything>` is an assembly in progress, or
-    a folder exec or the wrapper moved aside: swept once stale and its lock
-    free, kept while young or held."""
-    cache = tmp_path / "cache"
-    unicon_step.tidy(cache)
-    old = time.time() - unicon_step.STALE_SECONDS - 60
-    building = {}
-    for name in ("a", "b", "c"):
-        building[name] = cache / "envs" / f"{ENVS[name]}.x1y2"
-        (building[name] / "lib").mkdir(parents=True)
-        if name != "c":
-            os.utime(building[name], (old, old))
-    held = unicon_step.take_lock(cache / "locks" / f"envs-{ENVS['b']}.lock")
-    try:
-        unicon_step.sweep(cache)
-    finally:
-        os.close(held)
+@pytest.mark.parametrize(
+    "made",
+    [
+        lambda: Path("step/out/1/host").symlink_to("/etc/hostname"),
+        lambda: Path("step/out/1/folder").symlink_to("/etc"),
+        lambda: os.mkfifo("step/out/1/fifo"),
+        lambda: os.link("step/in/task/1.ans", "step/out/1/answer"),
+        lambda: os.link("step/out/1/output", "step/out/1/twice"),
+    ],
+    ids=["link", "folder-link", "fifo", "hard-link", "hard-link-inside"],
+)
+def test_seal_fails_on_a_link_a_fifo_or_a_hard_link(sealed: Path, made: Any) -> None:
+    made()
 
-    assert not building["a"].exists()
-    assert building["b"].exists() and building["c"].exists()
+    assert unicon_step.main(["unicon-step", "seal"]) == 1
 
 
-def test_environment_eviction_counts_nested_inodes_once_and_keeps_a_held_folder(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = tmp_path / "cache"
-    unicon_step.tidy(root)
-    first = root / "envs" / ENVS["a"]
-    second = root / "envs" / ENVS["b"]
-    for folder in (first, second):
-        (folder / "nested").mkdir(parents=True)
-        (folder / "nested/file").write_bytes(b"ten bytes!")
-    os.link(first / "nested/file", first / "same-inode")
-    assert unicon_step.folder_size(first) == 10
-    assert unicon_step.folder_size(first, linked=False) == 10
-    held = unicon_step.take_lock(root / "locks" / f"envs-{second.name}.lock")
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 0)
-    try:
-        unicon_step.make_room(root, 0)
-        assert not first.exists() and second.exists()
-    finally:
-        os.close(held)
-    unicon_step.make_room(root, 0)
-    assert not second.exists()
+def test_seal_fails_when_outputs_json_is_a_link(sealed: Path) -> None:
+    Path("step/outputs.json").unlink()
+    Path("step/outputs.json").symlink_to("/proc/self/environ")
+
+    assert unicon_step.main(["unicon-step", "seal"]) == 1
 
 
-def test_a_shared_environment_reader_blocks_eviction_of_a_large_folder(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = tmp_path / "cache"
-    unicon_step.tidy(root)
-    folder = root / "envs" / ENVS["c"]
-    (folder / "lib/python3.14/site-packages/numpy").mkdir(parents=True)
-    piece = folder / "lib/python3.14/site-packages/numpy/array.so"
-    with piece.open("wb") as file:
-        file.truncate(512 * 1024 * 1024)
-    os.link(piece, folder / "duplicate-inode")
-    held = os.open(
-        root / "locks" / f"envs-{folder.name}.lock", os.O_CREAT | os.O_RDONLY, 0o600
-    )
-    fcntl.flock(held, fcntl.LOCK_SH)
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 1)
-    try:
-        assert unicon_step.folder_size(folder, linked=False) == 512 * 1024 * 1024
-        unicon_step.make_room(root, 0)
-        assert piece.is_file()
-    finally:
-        os.close(held)
-    unicon_step.make_room(root, 0)
-    assert not folder.exists()
-
-
-def test_a_step_removes_archive_file_name_links_and_sweeps_an_abandoned_environment(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = tmp_path / "cache"
-    unicon_step.tidy(root)
-    archive = root / "objects" / ("d" * 64)
-    archive.write_bytes(b"verified archive")
-    unfinished = root / "envs" / f"{ENVS['e']}.partial"
-    (unfinished / "lib/nested").mkdir(parents=True)
-    (unfinished / "lib/nested/file").write_bytes(b"incomplete")
-    os.utime(unfinished, (0, 0))
-    with unicon_step.Cache.for_step([{"cached": True}]) as item:
-        assert item is not None
-        own = item.folder / "r1"
-        own.mkdir()
-        os.link(archive, own / archive.name)
-        os.link(own / archive.name, own / "python-3.14-linux.conda")
-        assert archive.stat().st_nlink == 3
-        assert not unfinished.exists()
-    assert archive.read_bytes() == b"verified archive"
-    assert archive.stat().st_nlink == 1
-    assert list((root / "items").iterdir()) == []
-
-
-def test_an_evicted_environment_leaves_its_name_whole_before_it_is_removed(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A wrapper killed while it removes an evicted folder leaves nothing
-    under the folder's own name for exec to take for whole, and the sweep
-    removes what it left."""
-    root = tmp_path / "cache"
-    unicon_step.tidy(root)
-    folder = root / "envs" / ENVS["f"]
-    (folder / "libexec").mkdir(parents=True)
-    (folder / "libexec/cc1plus").write_bytes(b"compiler")
-    (folder / "ready.json").write_text("{}")
-    real = unicon_step.remove
-
-    def killed(path: Path) -> None:
-        assert not folder.exists()
-        (path / "libexec/cc1plus").unlink()
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(unicon_step, "remove", killed)
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 0)
-    with pytest.raises(KeyboardInterrupt):
-        unicon_step.make_room(root, 0)
-    monkeypatch.setattr(unicon_step, "remove", real)
-    (left,) = (root / "envs").iterdir()
-    assert left.name.startswith(f"{folder.name}.evicting-")
-    assert not folder.exists()
-    os.utime(left, (0, 0))
-    unicon_step.sweep(root)
-    assert list((root / "envs").iterdir()) == []
-
-
-def test_each_folder_is_walked_once_a_step_however_many_pieces_it_fetches(
-    work: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Making room for each piece reads a folder's size the step already
-    counted, and walks again only a folder renamed into its name since."""
-    root = tmp_path / "cache"
-    unicon_step.tidy(root)
-    folder = root / "envs" / ENVS["a"]
-    (folder / "lib").mkdir(parents=True)
-    (folder / "lib/file").write_bytes(b"ten bytes!")
-    walked: list[Path] = []
-    real = unicon_step.folder_size
-
-    def counted(path: Path, linked: bool = True) -> int:
-        walked.append(path)
-        return real(path, linked)
-
-    monkeypatch.setattr(unicon_step, "folder_size", counted)
-    monkeypatch.setattr(unicon_step, "FOLDER_SIZES", {})
-    for _ in range(3):
-        unicon_step.make_room(root, 1)
-    assert walked == [folder]
-    replaced = root / "envs" / f"{ENVS['a']}.new"
-    (replaced / "lib").mkdir(parents=True)
-    (replaced / "lib/file").write_bytes(b"twenty bytes, twice!")
-    unicon_step.remove(folder)
-    replaced.rename(folder)
-    monkeypatch.setattr(unicon_step, "CACHE_CAP", 20)
-    unicon_step.make_room(root, 1)
-    assert walked == [folder, folder]
-    assert not folder.exists()
+def test_the_command_is_prepare_or_seal() -> None:
+    assert unicon_step.main(["unicon-step"]) == 2
+    assert unicon_step.main(["unicon-step", "report"]) == 2

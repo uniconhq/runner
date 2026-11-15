@@ -85,17 +85,11 @@ jobs:
           enable-cache: true
           cache-dependency-glob: primitive/uv.lock
       - run: uv sync --locked
-      # The primitives build on primitive-base, built here from the runner
-      # checkout so a change to the wrapper is tested with them before the
-      # runner release that pushes it. Plain docker builds, which see the
-      # images the daemon holds, where a buildx builder of its own would not.
-      - name: Build primitive-base and the image on it
-        run: |
-          docker build -q -f ../runner/images/primitive-base/Dockerfile -t primitive-base:ci ../runner
-          docker build -q --build-arg BASE_IMAGE=primitive-base:ci -t "$NAME:ci" .
+      # A plain docker build, which the daemon then holds for the tests' own
+      # builds on it, where a buildx builder of its own would not.
+      - run: docker build -q -t "$NAME:ci" .
       # Runs the image under sandbox flags: no network, read-only root, no
       # capabilities, seccomp, a user other than root (65532 here).
       - run: uv run pytest -m image
         env:
           PRIMITIVE_IMAGE: ${{ env.NAME }}:ci
-          BASE_IMAGE: primitive-base:ci

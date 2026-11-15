@@ -1,5 +1,6 @@
 """The docker CLI for the image tests: whether a daemon answers, a command
-run through it, and the repo's images built once.
+run through it, given `given` on its standard input, and the repo's images
+built once.
 """
 
 from __future__ import annotations
@@ -24,8 +25,10 @@ def docker_ready() -> bool:
     return found.returncode == 0
 
 
-def docker(*args: str, check: bool = True) -> str:
-    finished = subprocess.run(["docker", *args], capture_output=True, check=False)
+def docker(*args: str, check: bool = True, given: bytes | None = None) -> str:
+    finished = subprocess.run(
+        ["docker", *args], input=given, capture_output=True, check=False
+    )
     if check and finished.returncode != 0:
         raise AssertionError(
             f"docker {' '.join(args[:3])} failed: {finished.stderr.decode()[-2000:]}"
@@ -35,7 +38,7 @@ def docker(*args: str, check: bool = True) -> str:
 
 @cache
 def image(name: str) -> str:
-    """The repo's image `name`, such as primitive-base, built once."""
+    """The repo's image `name`, such as step-helper, built once."""
     tag = f"unicon-{name}:lab"
     docker(
         "build",
