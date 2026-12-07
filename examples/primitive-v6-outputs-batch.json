@@ -5,11 +5,12 @@
       "run": "r7Kq2",
       "outputs": {
         "output": {
-          "file": "out/1/output"
+          "folder": "out/1/output"
         },
         "time_ms": 412,
         "memory_kb": 18432,
-        "outcome": "accepted"
+        "ended": "finished",
+        "outcome": "finished"
       }
     },
     {
@@ -17,8 +18,9 @@
       "outputs": {
         "time_ms": 3,
         "memory_kb": 9216,
-        "outcome": "wrong_answer",
-        "message": "line 3 differs"
+        "ended": "finished",
+        "outcome": "finished",
+        "values_error": "its score is 'x', not a decimal number"
       }
     }
   ]

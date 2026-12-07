@@ -1,8 +1,9 @@
 """The escape fixtures' task holds together: every attack it runs is one
-escape.c knows, has an input of its own and a verdict it may end on, and
-the check judges escape.c's lines, refusing a run where a check not allowed
-escaped. Running the task is deploy's end to end (`tests/e2e/test_escape.py`),
-on a grading machine.
+escape.c knows, has an input of its own and a word it may end on, escape.c
+reads it where the workflow puts it, and the check judges escape.c's lines,
+refusing a run where a check not allowed escaped, with each verdict it
+writes listed in its manifest. Running the task is deploy's end to end
+(`tests/e2e/test_escape.py`), on a grading machine.
 """
 
 from __future__ import annotations
@@ -23,9 +24,10 @@ VERDICTS = {
     "time_limit",
     "memory_limit",
     "output_limit",
-    "runtime_error",
+    "crashed",
 }
-"""What an attack may end on: refused, or stopped at a limit."""
+"""What an attack may end on: the check's verdict when it finished, or how
+it ended at a limit."""
 
 
 @pytest.fixture(scope="module")
@@ -72,34 +74,59 @@ def test_nothing_escaped_but_what_is_allowed_is_accepted(check: ModuleType) -> N
         "ids INFO uid 60001",
     ]
 
-    assert check.judged(lines, {"capability-bounding-set"}) == (0, [])
+    assert check.judged(lines, {"capability-bounding-set"}) == ("accepted", [])
     assert check.judged(lines, set()) == (
-        1,
+        "wrong_answer",
         ["capability-bounding-set ESCAPED CapBnd:\t000001ffffffffff"],
     )
-    assert check.judged(["unknown mode x", ""], set()) == (1, [])
-    assert check.judged([], set()) == (1, [])
+    assert check.judged(["unknown mode x", ""], set()) == ("wrong_answer", [])
+    assert check.judged([], set()) == ("wrong_answer", [])
 
 
-def test_the_check_reports_what_escaped_and_tells_staff_every_line(
+def test_the_check_writes_what_escaped_and_every_line(
     check: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    report = tmp_path / "report"
-    report.mkdir()
-    (tmp_path / "output").write_text("bpf ESCAPED map created\nmount REFUSED no\n")
+    outbox = tmp_path / "out"
+    outbox.mkdir()
+    (tmp_path / "output").mkdir()
+    (tmp_path / "output" / "stdout").write_text(
+        "bpf ESCAPED map created\nmount REFUSED no\n"
+    )
     (tmp_path / "allowed").write_text(
         (TASK / "check" / "allowed").read_text() + "# a comment\n"
     )
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("UNICON_REPORT", str(report))
+    monkeypatch.setattr(check, "DATA", tmp_path)
+    monkeypatch.setattr(check, "OUTBOX", outbox)
 
     assert check.main() == 0
 
-    assert (report / "verdict").read_text() == "1\n"
-    assert (report / "escaped").read_text() == "1\n"
-    assert (report / "message").read_text() == "bpf ESCAPED map created"
-    assert not (report / "score").exists()
-    assert "mount REFUSED no" in (report / "staff_message").read_text()
+    assert (outbox / "verdict").read_text() == "wrong_answer\n"
+    assert (outbox / "escaped").read_text() == "1\n"
+    assert (outbox / "score").read_text() == "0\n"
+    assert "mount REFUSED no" in (outbox / "lines").read_text()
+    assert sorted(path.name for path in outbox.iterdir()) == [
+        "escaped",
+        "lines",
+        "score",
+        "verdict",
+    ]
+
+
+def test_the_checks_manifest_lists_each_verdict_it_writes_with_a_colour() -> None:
+    manifest = YAML(typ="safe").load((TASK / "check" / "program.yaml").read_text())
+
+    assert manifest["values"]["verdict"] == {
+        "type": "outcome",
+        "outcomes": {"accepted": "green", "wrong_answer": "red"},
+    }
+
+
+def test_escape_c_reads_its_attack_where_the_workflow_puts_it() -> None:
+    request = YAML(typ="safe").load((ESCAPE / "request.yaml").read_text())
+    [attack] = [step for step in request["steps"] if step["id"] == "attack"]
+
+    assert list(attack["with"]["data"]) == ["attack"]
+    assert '"/data/attack"' in (ESCAPE / "escape.c").read_text()
 
 
 def test_the_allowed_checks_are_the_boxes_own(check: ModuleType) -> None:

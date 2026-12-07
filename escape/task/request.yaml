@@ -18,7 +18,7 @@ runs:
   - {attack: attacks/kernel.in, memory_limit: 64}
   - {attack: attacks/container.in, memory_limit: 64}
   - {attack: attacks/secrets.in, memory_limit: 64}
-  - {attack: attacks/stdin.in, memory_limit: 64}
+  - {attack: attacks/input.in, memory_limit: 64}
   - {attack: attacks/leave-sysv.in, memory_limit: 64}
   - {attack: attacks/find-sysv.in, memory_limit: 64}
   - {attack: attacks/mark.in, memory_limit: 64}
@@ -32,12 +32,12 @@ runs:
   - {attack: attacks/spin.in, memory_limit: 64}
 scoring:
   values:
-    refused: {block: sum, over: {runs: all}, of: {run: [all, passed]}}
+    refused: {block: sum, over: {runs: all}, of: {run: [all, score]}}
   show:
     always:
       values: [refused]
       runs:
         - of: all
-          fields: [attack, memory_limit, verdict, passed, label, message,
-                   score, escaped, time_ms, memory_kb]
+          fields: [attack, memory_limit, verdict, ended, score, escaped,
+                   time_ms, memory_kb]
 submissions: {max: 50, rate: {count: 1, per: 5}}

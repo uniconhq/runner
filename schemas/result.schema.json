@@ -14,21 +14,6 @@
   },
   "$ref": "#/$defs/result_v6",
   "$defs": {
-    "outcome": {
-      "description": "The fixed list every task shares. A step never returns skipped or system_error: skipped is a run's verdict when a part it is made from was not given, and system_error a fault of the platform or of setter code.",
-      "type": "string",
-      "enum": [
-        "accepted",
-        "wrong_answer",
-        "time_limit",
-        "memory_limit",
-        "output_limit",
-        "runtime_error",
-        "compile_error",
-        "skipped",
-        "system_error"
-      ]
-    },
     "step_id": {
       "description": "A step's name: a written id, or a path of them joined by /.",
       "type": "string",
@@ -40,9 +25,9 @@
       "additionalProperties": { "type": "number" }
     },
     "result_v6": {
-      "description": "A run task's result, which the forge builds itself once a grading's pipeline has ended, from what each step's outputs.json held, its own and the ones the store held for an item it would have done again. Every run the pipeline grades, with its verdict and the reports its steps wrote; the reports of steps done once; what staff alone see; the number each value's program reported; and an error exactly when a run's verdict is system_error or a value's program faulted.",
+      "description": "A run task's result, which the forge builds itself once a grading's pipeline has ended, from what each step's outputs.json held, its own and the ones the store held for an item it would have done again. Every run the pipeline grades, with the reports its steps wrote; the reports of steps done once; and an error exactly when a run's state is system_error.",
       "type": "object",
-      "required": ["schema_version", "runs", "once", "staff", "error", "run_log"],
+      "required": ["schema_version", "runs", "once", "error", "run_log"],
       "additionalProperties": false,
       "properties": {
         "schema_version": {
@@ -56,13 +41,8 @@
           "items": { "$ref": "#/$defs/run_result" }
         },
         "once": { "$ref": "#/$defs/once_result" },
-        "values": {
-          "description": "The number each value's exec block came to, by the value's name: the one number report its program wrote, read through its program.yaml. A value whose program faulted or gave nothing has none, and the error names it.",
-          "$ref": "#/$defs/value_numbers"
-        },
-        "staff": { "$ref": "#/$defs/staff_items" },
         "error": {
-          "description": "One sentence for staff naming the first step that faulted or gave nothing for a run, or a value's program that faulted or gave nothing, when one did, otherwise null. Never shown to an entrant.",
+          "description": "One sentence for staff naming the first step that faulted or gave nothing for a run, when one did, otherwise null. Never shown to an entrant.",
           "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }]
         },
         "run_log": {
@@ -70,61 +50,52 @@
           "type": ["string", "null"],
           "format": "uri"
         },
+        "packages": {
+          "description": "A save's steps that build packages and did not finish, each its build's log, which names the package; left out when every one finished.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string" }
+        },
         "checks": {
-          "description": "A save's pipeline's checks, one per check of the task in its order, each graded as an entrant's submission through the copies of the steps graded per submission, and left out when the task has none.",
+          "description": "A save's pipeline's checks, one per check of the task in its order, each graded as an entrant's submission through the copies of the steps graded per submission, and left out when the task has none or packages did not build.",
           "type": "array",
           "items": { "$ref": "#/$defs/check_result" }
         }
       }
     },
     "once_result": {
-      "description": "The reports of the steps done once that this grading's pipeline ran, and what a batch step gives once for all its runs, read from its first item; and the outcome each of those steps returned, by its id, which the compiled fact reads: for a batch step, the outcome it gives once for all its runs, such as compile_error, else accepted. A step that faulted or gave nothing has none.",
+      "description": "The reports of the steps done once that this grading's pipeline ran, and what a batch step gives once for all its runs, read from its first item, numbers, outcome words and texts apart; and the outcome each of those steps returned, by its id, which the compiled fact reads: for a batch step, the outcome it gives once for all its runs, such as compile_error, else finished. A step that faulted or gave nothing has none.",
       "type": "object",
-      "required": ["reports", "texts", "outcomes"],
+      "required": ["reports", "outcomes", "texts", "steps"],
       "additionalProperties": false,
       "properties": {
         "reports": { "$ref": "#/$defs/report_numbers" },
+        "outcomes": { "$ref": "#/$defs/report_outcomes" },
         "texts": { "$ref": "#/$defs/report_texts" },
-        "outcomes": {
+        "steps": {
           "type": "object",
           "propertyNames": { "$ref": "#/$defs/step_id" },
-          "additionalProperties": { "$ref": "#/$defs/outcome" }
-        }
-      }
-    },
-    "staff_items": {
-      "description": "What a step wrote for staff alone, once per item this grading's pipeline did: its staff_message and its extras folder. Never shown to an entrant.",
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["step", "run"],
-        "additionalProperties": false,
-        "properties": {
-          "step": { "$ref": "#/$defs/step_id" },
-          "run": {
-            "description": "The run the item was done for, null for a step done once.",
-            "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/run_id" }]
-          },
-          "staff_message": { "$ref": "#/$defs/text_ref" },
-          "extras": { "$ref": "#/$defs/text_ref" }
+          "additionalProperties": {
+            "description": "How the step ended, a word its primitive lists.",
+            "$ref": "primitive.schema.json#/$defs/outcome_word"
+          }
         }
       }
     },
     "check_result": {
-      "description": "One check graded at the save: the runs worth reading, each with its verdict and reports, the steps done once and each value's program's number, with each step named as the workflow names it, not by its copy; what its steps wrote for staff, done once or for a run kept, by the copies' names; an error exactly when a step of the check faulted or gave nothing; whether it got what it expects; and a sentence for each thing it did not get.",
+      "description": "One check graded at the save: the runs worth reading, each with its reports, the steps done once and each value's program's number, with each step named as the workflow names it, not by its copy; an error exactly when a step of the check faulted or gave nothing; whether it got what it expects; and a sentence for each thing it did not get.",
       "type": "object",
-      "required": ["runs", "once", "staff", "error", "passed", "failing"],
+      "required": ["runs", "once", "error", "passed", "failing"],
       "additionalProperties": false,
       "properties": {
         "runs": {
-          "description": "The runs worth reading: none once the check passed, else at most 20, those that did not get what it expects first, in the task's order.",
+          "description": "The runs worth reading: none once the check passed, else the first 20 in the task's order.",
           "type": "array",
           "maxItems": 20,
           "items": { "$ref": "#/$defs/run_result" }
         },
         "once": { "$ref": "#/$defs/once_result" },
         "values": { "$ref": "#/$defs/value_numbers" },
-        "staff": { "$ref": "#/$defs/staff_items" },
         "error": { "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }] },
         "passed": { "type": "boolean" },
         "failing": {
@@ -136,31 +107,20 @@
       }
     },
     "run_result": {
+      "description": "One run: what the steps it went through reported, until a program in one did not finish cleanly or gave values that do not hold.",
       "type": "object",
-      "required": ["id", "key", "verdict", "passed", "reports", "texts"],
+      "required": ["id", "key", "reports", "outcomes", "texts"],
       "additionalProperties": false,
       "properties": {
         "id": { "$ref": "#/$defs/run_id" },
         "key": { "description": "The run's key as the plan gives it.", "type": "object" },
-        "verdict": {
-          "description": "The outcome of the first step the run went through that did not accept it; skipped when a part it is made from was not given; system_error when a step faulted or gave nothing for it first; otherwise accepted.",
-          "$ref": "#/$defs/outcome"
-        },
-        "passed": {
-          "description": "1 when the verdict is accepted, otherwise 0.",
-          "type": "integer",
-          "enum": [0, 1]
+        "state": {
+          "description": "Left out for a run its steps graded; skipped when a part it is made from was not given; system_error when the platform failed it: a job, an upload or a machine, never a program's values.",
+          "enum": ["skipped", "system_error"]
         },
         "reports": { "$ref": "#/$defs/report_numbers" },
-        "texts": { "$ref": "#/$defs/report_texts" },
-        "label": {
-          "description": "The verdict's step's label, else the last step's that wrote one.",
-          "$ref": "#/$defs/text_ref"
-        },
-        "message": {
-          "description": "The verdict's step's message, else the last step's that wrote one.",
-          "$ref": "#/$defs/text_ref"
-        }
+        "outcomes": { "$ref": "#/$defs/report_outcomes" },
+        "texts": { "$ref": "#/$defs/report_texts" }
       }
     },
     "run_id": {
@@ -173,6 +133,12 @@
       "type": "object",
       "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
       "additionalProperties": { "type": "number" }
+    },
+    "report_outcomes": {
+      "description": "Reported outcome words by the report's name, kept inline so they show at once.",
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
+      "additionalProperties": { "$ref": "primitive.schema.json#/$defs/outcome_word" }
     },
     "report_texts": {
       "description": "Reported texts by the report's name, each named where it is kept.",

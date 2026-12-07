@@ -11,14 +11,14 @@
         "entrant.stopped_by": "wall_clock",
         "judge.time_ms": 2,
         "judge.memory_kb": 4096,
-        "judge.ended": "runtime_error",
+        "judge.ended": "crashed",
         "judge.signal": "SIGKILL",
         "judge.ended_at": 3010,
         "judge.stopped_by": "entrant",
         "facts": {
           "file": "out/1/facts.json"
         },
-        "outcome": "accepted"
+        "outcome": "finished"
       }
     }
   ]

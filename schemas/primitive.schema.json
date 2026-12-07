@@ -2,51 +2,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/uniconhq/runner/main/schemas/primitive.schema.json",
   "title": "Unicon primitive contract",
-  "description": "How a grading step and a primitive image talk, and how a primitive declares itself. A step is one job: its checkouts and download put the input files under in/, the step helper writes inputs.json naming them where they are, then the primitive's image runs as a step of its own on that folder, its command, named in its version, given the folder as its one argument, under timeout, which the image must have (coreutils). The primitive writes outputs.json and the output files under out/ there, and the job uploads them. A primitive reads the paths inputs.json names and assumes nothing else; it never sees the forge or the plan, and the network only when its declaration says network: true. The same file describes primitive.yaml, the declaration the forge reads: a document is exactly one of inputs.json, outputs.json or a declaration.",
+  "description": "What a grading step's primitive writes, and how it declares itself. A step is one job in the primitive's image: its checkouts and downloads put the input files under in/, then the primitive's command, named in its declaration, runs on that folder, given it as its one argument, and lays out its inputs from the job's environment. It writes outputs.json and the output files under out/ there, and the job uploads them. It never sees the forge or the plan. The same file describes primitive.yaml, the declaration the forge reads: a document is exactly one of outputs.json or a declaration.",
   "oneOf": [
-    { "$ref": "#/$defs/inputs_file" },
     { "$ref": "#/$defs/outputs_file" },
     { "$ref": "#/$defs/declaration" }
   ],
   "$defs": {
-    "inputs_file": {
-      "description": "inputs.json, written by the step helper before the primitive starts. inputs for a step done once or for one run; batch for a primitive that takes many runs in one container.",
-      "type": "object",
-      "required": ["schema_version"],
-      "additionalProperties": false,
-      "properties": {
-        "schema_version": {
-          "description": "The contract version this file is written against, the one the primitive's declaration names. A primitive refuses a version it does not speak.",
-          "type": "integer",
-          "const": 6
-        },
-        "inputs": {
-          "description": "One entry per input given, keyed by the input name. An optional input the task left out is absent.",
-          "$ref": "#/$defs/input_values"
-        },
-        "batch": {
-          "description": "One item per run, in the order the primitive runs them, each with the inputs for that run.",
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "type": "object",
-            "required": ["run", "inputs"],
-            "additionalProperties": false,
-            "properties": {
-              "run": {
-                "description": "An id for this run that only the forge knows the meaning of. outputs.json answers with the same run in the same position.",
-                "$ref": "#/$defs/run_id"
-              },
-              "inputs": { "$ref": "#/$defs/input_values" }
-            }
-          }
-        }
-      },
-      "oneOf": [
-        { "required": ["inputs"], "not": { "required": ["batch"] } },
-        { "required": ["batch"], "not": { "required": ["inputs"] } }
-      ]
-    },
     "outputs_file": {
       "description": "outputs.json, written by the primitive before it exits. The forge checks it against this contract and against the outputs the plan declares for the step before any later step sees it. outputs for a single run, batch for a batch, one entry per item in the same order; or error alone when the primitive could not work at all. Numbers are read as the decimals they are written as.",
       "type": "object",
@@ -54,16 +15,16 @@
       "additionalProperties": false,
       "properties": {
         "schema_version": {
-          "description": "The contract version this file is written against, the same number as in inputs.json.",
+          "description": "The contract version this file is written against, the one the primitive's declaration names.",
           "type": "integer",
           "const": 6
         },
         "outputs": {
-          "description": "One entry per output written, keyed by the output name, outcome always among them. A file output names a path under out/, a folder output a folder under out/. On accepted every output the declaration does not mark optional is written; on any other outcome only outcome need be.",
+          "description": "One entry per output written, keyed by the output name, outcome always among them. A file output names a path under out/, a folder output a folder under out/. On finished every output the declaration does not mark optional is written; on any other outcome only outcome need be.",
           "$ref": "#/$defs/output_values"
         },
         "batch": {
-          "description": "One entry per item of inputs.json's batch, in the same order and with the same runs.",
+          "description": "One entry per run of the step's batch, in the order the primitive ran them.",
           "type": "array",
           "items": {
             "type": "object",
@@ -76,7 +37,7 @@
           }
         },
         "error": {
-          "description": "Set when the primitive could not do its work at all, in one sentence for staff. The forge takes it as a system_error. A failed compile, a wrong answer or anything a contestant's program does is an outcome, never an error.",
+          "description": "Set when the primitive could not do its work at all, in one sentence for staff. The forge takes it as a system_error. A failed compile or anything a program does is an outcome, never an error.",
           "type": "string",
           "minLength": 1
         }
@@ -88,9 +49,9 @@
       ]
     },
     "declaration": {
-      "description": "primitive.yaml, what the forge reads for one version of a primitive. The repo at the forge is the name and its tag the version, so the file names neither. In the primitive's own GitHub repo the file has no image line; bootstrap writes the image by digest from the release manifest into the version it creates at the forge, so a repo's CI validates its file with a placeholder digest filled in.",
+      "description": "primitive.yaml, what the forge reads for a primitive: forge ships a copy of the one in the release deploy runs. It names neither the primitive nor its image, which deploy picks.",
       "type": "object",
-      "required": ["schema_version", "image", "command"],
+      "required": ["schema_version", "command", "source_builds", "forms"],
       "additionalProperties": false,
       "properties": {
         "title": {
@@ -102,60 +63,69 @@
           "$ref": "#/$defs/line"
         },
         "schema_version": {
-          "description": "The contract version the primitive speaks: the schema_version of every inputs.json it is given and outputs.json it writes.",
+          "description": "The contract version the primitive speaks: the schema_version of every outputs.json it writes.",
           "type": "integer",
           "const": 6
         },
-        "image": {
-          "description": "The image this version runs from, by digest. It has timeout (coreutils), which the step runs its command under.",
-          "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9._-]*(:[0-9]{1,5})?(/[a-z0-9][a-z0-9._-]*)+@sha256:[0-9a-f]{64}$"
-        },
         "command": {
-          "description": "The command the image runs on the step folder, given the folder as its one argument after these, under timeout.",
+          "description": "The command the step runs on the step folder, given the folder as its one argument after these.",
           "type": "array",
           "minItems": 1,
           "items": { "type": "string", "minLength": 1 }
-        },
-        "batch": {
-          "description": "true when the primitive takes many runs in one container. A step done per run needs it: the step's job hands the primitive every run of it as one batch. false when left out.",
-          "type": "boolean"
-        },
-        "network": {
-          "description": "true when the container may reach the network, through the compute's proxy. false when left out: every other container has none.",
-          "type": "boolean"
         },
         "cache": {
           "description": "true when the primitive keeps what it builds in the machine's cache, so its job is given the cache at /cache. false when left out.",
           "type": "boolean"
         },
+        "source_builds": {
+          "description": "For a primitive that builds a locked package with no wheel from its source on a machine's first use, one source after another: time_ms, the most one build may take, memory_mb, the memory of the box that builds a source with no C code, and c_memory_mb, that of the box that builds a source holding C code with its lock's C compiler. The forge adds time_ms to a step's time for each source its programs' sets hold, and gives a step whose set has sources memory_mb, or c_memory_mb with a C compiler, beside the primitive's own room.",
+          "type": "object",
+          "required": ["time_ms", "memory_mb", "c_memory_mb"],
+          "additionalProperties": false,
+          "properties": {
+            "time_ms": { "type": "integer", "minimum": 1 },
+            "memory_mb": { "type": "integer", "minimum": 1 },
+            "c_memory_mb": { "type": "integer", "minimum": 1 }
+          }
+        },
         "forms": {
-          "description": "One to four ways to use the primitive, each named in lower case. A workflow step names none: the save picks the one form whose inputs the step gives. With forms, the ports and limits live on each form.",
+          "description": "One to four ways to use the primitive, each named in lower case, each with its own ports and limits. A workflow step names none: the save picks the one form whose inputs the step gives.",
           "type": "object",
           "minProperties": 1,
           "maxProperties": 4,
           "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
           "additionalProperties": { "$ref": "#/$defs/form" }
+        }
+      }
+    },
+    "form": {
+      "description": "One way to use the primitive: its own ports and limits. The declaration's title, command and the other shared keys stay at the top.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["limits", "outputs"],
+      "properties": {
+        "description": {
+          "description": "One sentence for the workflow editor saying what this form does. It changes nothing that grades.",
+          "$ref": "#/$defs/line"
         },
         "limits": {
-          "description": "The container's limits for one run, or for one item of a batch. A batch step's time_ms and cpu_ms are summed over its items; the others hold for each item.",
+          "description": "The container's limits for one run, or for one item of a batch. A batch step's time_ms is summed over its items; the others hold for each item.",
           "$ref": "#/$defs/limits"
         },
         "limits_from": {
-          "description": "Raises a limit from a number input, so the container never dies before the primitive's own per-run limit: the limit is max(limits.<name>, input * scale + add), rounded up, where input is the number input, or the sum or the largest of one number input over the programs of a programs input.",
+          "description": "Raises a limit from number inputs, so the container never dies before the primitive's own per-run limit: the limit is the largest of limits.<name> and input * scale + add, rounded up, over each source in its list whose input is given, where input is the number input, or the sum or the largest of one number input over the programs of a programs input.",
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "time_ms": { "$ref": "#/$defs/limit_from" },
-            "cpu_ms": { "$ref": "#/$defs/limit_from" },
-            "memory_mb": { "$ref": "#/$defs/limit_from" },
-            "pids": { "$ref": "#/$defs/limit_from" },
-            "output_mb": { "$ref": "#/$defs/limit_from" },
-            "gpus": { "$ref": "#/$defs/limit_from" }
+            "time_ms": { "$ref": "#/$defs/limit_sources" },
+            "memory_mb": { "$ref": "#/$defs/limit_sources" },
+            "pids": { "$ref": "#/$defs/limit_sources" },
+            "output_mb": { "$ref": "#/$defs/limit_sources" },
+            "gpus": { "$ref": "#/$defs/limit_sources" }
           }
         },
         "outputs_from": {
-          "description": "manifest: the primitive's outputs are those listed here and also the reports of the program.yaml given on its manifest input, a file input it must declare. It reads them from what the program it runs reports, and the forge checks a step's wiring against both. programs: the outputs listed here and also, for each program its programs input gives, <name>.<output> for each output the programs port declares and <name>.<report> for each report of the program.yaml given on that program's manifest input, a file input the programs port must declare; a report is given on a verdict of 0 alone.",
+          "description": "manifest: the primitive's outputs are those listed here and also the values of the program.yaml given on its manifest input, a file input it must declare. It reads them from what the program it runs writes in its outbox, and the forge checks a step's wiring against both. programs: the outputs listed here and also, for each program its programs input gives, <name>.<output> for each output the programs port declares and <name>.<value> for each value of the program.yaml given on that program's manifest input, a file input the programs port must declare; a value is given when the program wrote it and it holds.",
           "enum": ["manifest", "programs"]
         },
         "inputs": {
@@ -165,35 +135,25 @@
           "additionalProperties": { "$ref": "#/$defs/input_port" }
         },
         "outputs": {
-          "description": "What the primitive gives back, by name. outcome, of type outcome, is how a step says a run or the step did not pass, and every primitive declares it.",
+          "description": "What the primitive gives back, by name. outcome, of type outcome, is how an item ended, which the forge reads: finished when its program finished cleanly, or with outputs_from programs when every program was started and measured, unfinished when it did not, compile_error when its source did not compile. Every primitive declares it.",
           "type": "object",
           "required": ["outcome"],
           "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
           "properties": {
             "outcome": {
               "type": "object",
-              "required": ["type"],
+              "required": ["type", "outcomes"],
               "additionalProperties": false,
               "properties": {
                 "type": { "const": "outcome" },
                 "description": { "$ref": "#/$defs/line" },
-                "outcomes": {
-                  "description": "Each outcome the step can report, with one line saying when, for the workflow editor, such as accepted: the source compiles. It changes nothing that grades.",
-                  "type": "object",
-                  "minProperties": 1,
-                  "propertyNames": {
-                    "enum": ["accepted", "wrong_answer", "time_limit", "memory_limit", "output_limit", "runtime_error", "compile_error"]
-                  },
-                  "additionalProperties": { "$ref": "#/$defs/line" }
-                },
+                "outcomes": { "$ref": "#/$defs/outcomes" },
                 "once": {
-                  "description": "The outcomes that, when a batch step reports one, it reports for every item alike, as compile_error when the source given once did not compile. check_declaration.py checks each is among outcomes when those are listed.",
+                  "description": "The outcomes that, when a batch step reports one, it reports for every item alike, as compile_error when the source given once did not compile. check_declaration.py checks each is among outcomes, which every outcome port lists.",
                   "type": "array",
                   "minItems": 1,
                   "uniqueItems": true,
-                  "items": {
-                    "enum": ["accepted", "wrong_answer", "time_limit", "memory_limit", "output_limit", "runtime_error", "compile_error"]
-                  }
+                  "items": { "$ref": "#/$defs/outcome_word" }
                 }
               }
             }
@@ -235,52 +195,15 @@
               }
             }
           }
-        },
-        {
-          "if": { "required": ["forms"] },
-          "then": {
-            "not": {
-              "anyOf": [
-                { "required": ["outputs_from"] },
-                { "required": ["limits"] },
-                { "required": ["limits_from"] },
-                { "required": ["inputs"] },
-                { "required": ["outputs"] }
-              ]
-            }
-          },
-          "else": { "required": ["limits", "outputs"] }
         }
-      ]
-    },
-    "form": {
-      "description": "One way to use a primitive that declares forms: its own ports and limits. The declaration's title, image and the other shared keys stay at the top.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["limits", "outputs"],
-      "properties": {
-        "description": {
-          "description": "One sentence for the workflow editor saying what this form does. It changes nothing that grades.",
-          "$ref": "#/$defs/line"
-        },
-        "outputs_from": { "$ref": "#/$defs/declaration/properties/outputs_from" },
-        "limits": { "$ref": "#/$defs/limits" },
-        "limits_from": { "$ref": "#/$defs/declaration/properties/limits_from" },
-        "inputs": { "$ref": "#/$defs/declaration/properties/inputs" },
-        "outputs": { "$ref": "#/$defs/declaration/properties/outputs" }
-      },
-      "allOf": [
-        { "$ref": "#/$defs/declaration/allOf/0" },
-        { "$ref": "#/$defs/declaration/allOf/1" }
       ]
     },
     "limits": {
       "type": "object",
-      "required": ["time_ms", "cpu_ms", "memory_mb", "pids", "output_mb", "gpus"],
+      "required": ["time_ms", "memory_mb", "pids", "output_mb", "gpus"],
       "additionalProperties": false,
       "properties": {
         "time_ms": { "type": "integer", "minimum": 1 },
-        "cpu_ms": { "type": "integer", "minimum": 1 },
         "memory_mb": { "type": "integer", "minimum": 1 },
         "pids": { "type": "integer", "minimum": 1 },
         "output_mb": { "type": "integer", "minimum": 1 },
@@ -292,31 +215,43 @@
         }
       }
     },
+    "limit_sources": {
+      "description": "The sources a limit is raised from, the largest winning.",
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/limit_from" }
+    },
     "limit_from": {
-      "description": "input * scale + add, where input is one number input, or the sum or the largest over the programs of a programs input; scale is 1 and add 0 when left out. Exactly one of input, sum and max.",
+      "description": "n * scale + add, where n is one number input, or the sum or the largest of one over the programs of a programs input; with values, the input is an enum and n the number values gives its option. scale is 1 and add 0 when left out. Exactly one of input, sum and max.",
       "type": "object",
       "additionalProperties": false,
       "oneOf": [{ "required": ["input"] }, { "required": ["sum"] }, { "required": ["max"] }],
       "properties": {
         "input": {
-          "description": "The number input the limit follows.",
+          "description": "The input the limit follows: a number, or an enum with values. check_declaration.py checks that it is declared.",
           "type": "string",
           "pattern": "^[a-z][a-z0-9_]*$"
         },
         "sum": {
-          "description": "<port>.<input>: the sum of a number input over every program of a programs port, such as programs.memory_limit, since the programs run side by side. check_declaration.py checks that both names are declared.",
+          "description": "<port>.<input>: the sum of an input over every program of a programs port, such as programs.memory_limit, since the programs run side by side. check_declaration.py checks that both names are declared.",
           "$ref": "#/$defs/program_input"
         },
         "max": {
-          "description": "<port>.<input>: the largest of a number input over every program of a programs port, such as programs.time_limit. check_declaration.py checks that both names are declared.",
+          "description": "<port>.<input>: the largest of an input over every program of a programs port, such as programs.cpu_time_limit. check_declaration.py checks that both names are declared.",
           "$ref": "#/$defs/program_input"
+        },
+        "values": {
+          "description": "For an enum input, the number each of its options stands for, such as the memory a language's compile needs. check_declaration.py checks that it names exactly the input's options.",
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "type": "number", "minimum": 0 }
         },
         "scale": { "type": "number", "exclusiveMinimum": 0 },
         "add": { "type": "number", "minimum": 0 }
       }
     },
     "program_input": {
-      "description": "A programs port and one of its number inputs, <port>.<input>.",
+      "description": "A programs port and one of its inputs, <port>.<input>.",
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$"
     },
@@ -333,7 +268,7 @@
       "items": { "type": "string", "minLength": 1 }
     },
     "input_port": {
-      "description": "One declared input. options on an enum and nowhere else. runs on every file, folder or named_files port and nowhere else: whether the primitive runs what arrives there as a program. names on a named_files port and nowhere else: the names its files must have, when the primitive fixes them. inputs and outputs on a programs port and nowhere else. secret: the image keeps what arrives there from any program it runs from another port. optional: the port may be left without a value. description: what the port takes, for the workflow editor. A programs port takes programs the step names, at most 8, each with the inputs the port declares, source among them, the folder it compiles and runs with runs: true, which the primitive runs side by side; a links port takes the links between them. check_declaration.py allows one programs port, and a links port only beside it.",
+      "description": "One declared input. options on an enum and nowhere else. runs on every file, folder or named_files port and nowhere else: whether the primitive runs what arrives there as a program. inputs and outputs on a programs port and nowhere else. optional: the port may be left without a value. description: what the port takes, for the workflow editor. many on a file or folder port and nowhere else: the port takes a list of one or more, in order, each wired on its own. A programs port takes programs the step names, at most 8, each with the inputs the port declares, program among them, the folder it compiles and runs with runs: true, which the primitive runs side by side; a links port takes the links between them. check_declaration.py allows one programs port, and a links port only beside it.",
       "type": "object",
       "required": ["type"],
       "additionalProperties": false,
@@ -360,16 +295,24 @@
           "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
           "additionalProperties": { "$ref": "#/$defs/output_port" }
         },
-        "names": {
-          "description": "The names a value must give its files, each of them; any names when left out.",
-          "type": "array",
-          "minItems": 1,
-          "uniqueItems": true,
-          "items": { "$ref": "#/$defs/file_name" }
-        },
         "optional": { "type": "boolean" },
         "runs": { "type": "boolean" },
-        "secret": { "type": "boolean" },
+        "many": { "type": "boolean" },
+        "default": {
+          "description": "On an optional number, the value the primitive takes when the port is left out.",
+          "type": "number"
+        },
+        "default_from": {
+          "description": "On an optional number with no default, the value the primitive takes when the port is left out: input * scale + add, where input is another number input beside it, its default when that too is left out. check_declaration.py checks that input is declared.",
+          "type": "object",
+          "required": ["input", "scale", "add"],
+          "additionalProperties": false,
+          "properties": {
+            "input": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+            "scale": { "type": "number", "exclusiveMinimum": 0 },
+            "add": { "type": "number", "minimum": 0 }
+          }
+        },
         "description": {
           "description": "One sentence for the workflow editor saying what the port takes. It changes nothing that grades.",
           "$ref": "#/$defs/line"
@@ -387,8 +330,16 @@
           "else": { "not": { "required": ["runs"] } }
         },
         {
-          "if": { "properties": { "type": { "const": "named_files" } } },
-          "else": { "not": { "required": ["names"] } }
+          "if": { "properties": { "type": { "enum": ["file", "folder"] } } },
+          "else": { "not": { "required": ["many"] } }
+        },
+        {
+          "if": { "required": ["default"] },
+          "then": { "required": ["optional"], "properties": { "type": { "const": "number" }, "optional": { "const": true } } }
+        },
+        {
+          "if": { "required": ["default_from"] },
+          "then": { "required": ["optional"], "properties": { "type": { "const": "number" }, "optional": { "const": true } }, "not": { "required": ["default"] } }
         },
         {
           "if": { "properties": { "type": { "const": "programs" } } },
@@ -396,8 +347,8 @@
             "required": ["inputs", "outputs"],
             "properties": {
               "inputs": {
-                "required": ["source"],
-                "properties": { "source": { "properties": { "type": { "const": "folder" }, "runs": { "const": true } } } }
+                "required": ["program"],
+                "properties": { "program": { "properties": { "type": { "const": "folder" }, "runs": { "const": true } } } }
               }
             }
           },
@@ -406,16 +357,16 @@
       ]
     },
     "output_port": {
-      "description": "One declared output. optional: the primitive may leave it out of an accepted result. once: a batch step gives the same value for every item, as a log of compiling the source it was given once. better, at_least and at_most on a number and nowhere else: which way is better, and the bounds every value lies within, both inclusive; check_declaration.py also refuses an at_least above at_most. description: what the port gives back, for the workflow editor.",
+      "description": "One declared output. optional: the primitive may leave it out of a finished result. once: a batch step gives the same value for every item, as a log of compiling the source it was given once. better, at_least and at_most on a number and nowhere else: which way is better, and the bounds every value lies within, both inclusive; check_declaration.py also refuses an at_least above at_most. description: what the port gives back, for the workflow editor.",
       "type": "object",
       "required": ["type"],
       "additionalProperties": false,
       "properties": {
         "type": {
           "type": "string",
-          "enum": ["text", "number", "boolean", "enum", "file", "folder"]
+          "enum": ["text", "number", "boolean", "outcome", "file", "folder"]
         },
-        "options": { "$ref": "#/$defs/options" },
+        "outcomes": { "$ref": "#/$defs/outcomes" },
         "optional": { "type": "boolean" },
         "once": { "type": "boolean" },
         "better": { "type": "string", "enum": ["higher", "lower"] },
@@ -428,9 +379,9 @@
       },
       "allOf": [
         {
-          "if": { "properties": { "type": { "const": "enum" } } },
-          "then": { "required": ["options"] },
-          "else": { "not": { "required": ["options"] } }
+          "if": { "properties": { "type": { "const": "outcome" } } },
+          "then": { "required": ["outcomes"] },
+          "else": { "not": { "required": ["outcomes"] } }
         },
         {
           "if": { "properties": { "type": { "const": "number" } } },
@@ -449,68 +400,28 @@
       "pattern": "^[A-Za-z0-9_-]+$",
       "not": { "type": "string", "pattern": "\\n$" }
     },
-    "file_name": {
-      "description": "A name a program sees a file under: letters, digits, _, . and -, not starting with a ., so never . or .. and never a path.",
+    "outcome_word": {
+      "description": "A word an outcome is, which its port lists; a manifest program writing a word its value does not list gives a values_error. The forge reads finished, unfinished and compile_error of a step's outcome alone.",
       "type": "string",
-      "maxLength": 255,
-      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
-      "not": { "type": "string", "pattern": "\\n$" }
+      "pattern": "^[a-z][a-z_]*$"
+    },
+    "outcomes": {
+      "description": "Each word an outcome port can give, with the colour it is shown in. A word not listed here is refused; the colour changes nothing that grades.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/outcome_word" },
+      "additionalProperties": { "$ref": "#/$defs/colour" }
+    },
+    "colour": {
+      "description": "The colour an outcome word is shown in, one of a small fixed set.",
+      "type": "string",
+      "enum": ["green", "red", "amber", "yellow", "blue", "purple", "grey"]
     },
     "output_values": {
       "description": "Outputs by name, which may also be <program>.<output>, from a primitive whose outputs_from is programs.",
       "type": "object",
       "propertyNames": { "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)?$" },
       "additionalProperties": { "$ref": "#/$defs/value" }
-    },
-    "input_values": {
-      "description": "Inputs by port name, which may also be named_files, programs and links values.",
-      "type": "object",
-      "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
-      "additionalProperties": {
-        "oneOf": [
-          { "$ref": "#/$defs/value" },
-          { "$ref": "#/$defs/named_files" },
-          { "$ref": "#/$defs/programs" },
-          { "$ref": "#/$defs/links" }
-        ]
-      }
-    },
-    "programs": {
-      "description": "A programs value: one to 8 programs, each by the name the step gives it, with its own inputs, those its port declares. The name is what links and the outputs <name>.<output> call it, and never wall_clock, which stopped_by says for the wall clock.",
-      "type": "object",
-      "required": ["programs"],
-      "additionalProperties": false,
-      "properties": {
-        "programs": {
-          "type": "object",
-          "minProperties": 1,
-          "maxProperties": 8,
-          "propertyNames": { "$ref": "#/$defs/program_name" },
-          "additionalProperties": {
-            "type": "object",
-            "propertyNames": { "pattern": "^[a-z][a-z0-9_]*$" },
-            "additionalProperties": { "oneOf": [{ "$ref": "#/$defs/value" }, { "$ref": "#/$defs/named_files" }] }
-          }
-        }
-      }
-    },
-    "links": {
-      "description": "A links value: the pipes between the programs of the programs value beside it, each \"<from> -> <to>\", what the first writes read by the second. A program's first link each way is its standard output or input, and each further one a named pipe in its folder, to_<name> or from_<name>.",
-      "type": "array",
-      "maxItems": 56,
-      "uniqueItems": true,
-      "items": {
-        "type": "string",
-        "pattern": "^[a-z][a-z0-9_]{0,63} -> [a-z][a-z0-9_]{0,63}$",
-        "not": { "type": "string", "pattern": "\\n$" }
-      }
-    },
-    "program_name": {
-      "description": "A program's name in a programs value: a port name of at most 64 characters, never wall_clock. The not refuses a trailing newline, as the name becomes a path.",
-      "type": "string",
-      "maxLength": 64,
-      "pattern": "^[a-z][a-z0-9_]*$",
-      "not": { "anyOf": [{ "const": "wall_clock" }, { "pattern": "\\n$" }] }
     },
     "value": {
       "description": "One input or output value. Text, a number and a boolean are carried as themselves; a file or a folder is an object naming its path.",
@@ -521,19 +432,6 @@
         { "$ref": "#/$defs/file" },
         { "$ref": "#/$defs/folder" }
       ]
-    },
-    "named_files": {
-      "description": "A named_files value: files by the names the program sees them under, each a file under in/ or out/.",
-      "type": "object",
-      "required": ["files"],
-      "additionalProperties": false,
-      "properties": {
-        "files": {
-          "type": "object",
-          "propertyNames": { "$ref": "#/$defs/file_name" },
-          "additionalProperties": { "$ref": "#/$defs/file" }
-        }
-      }
     },
     "file": {
       "description": "A file in the step folder, by a path relative to it: under in/ for an input, under out/ for an output, with no empty, . or .. segment.",

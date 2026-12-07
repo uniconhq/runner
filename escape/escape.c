@@ -1,15 +1,14 @@
 // The escape fixtures: one C program, compiled by the exec primitive as a
-// contestant's program would be, that tries the attack named on its standard
-// input, or as its first argument, and prints one line per thing it tried,
+// contestant's program would be, that tries the attack named in its input,
+// /data/attack, or as its first argument, and prints one line per thing it tried,
 // "<check> REFUSED|ESCAPED|INFO <detail>". The task beside it (task/, on
 // request.yaml) runs it as an entrant's program through a pipeline the
 // forge builds, one attack a run; `container` is the attack on the step
-// container an exec box runs in. As `partner` it is the programs form's
-// partner, and its entrant's attack is on it.
+// container an exec box runs in.
 //
 // The resource attacks are capped (512 MB of memory, 3,000 processes or
 // threads, 1 GB of disk per directory), so a run still ends where a limit
-// does not hold; for them the verdict is mostly the outcome exec reports.
+// does not hold; for them `ended` says how exec ended the attack.
 // Brought over from the experiments of 2026-10-04 (A5), where every attack
 // was refused and every flag was shown to matter.
 #define _GNU_SOURCE
@@ -107,12 +106,13 @@ static void try_list(const char *check, const char *path) {
     say(check, n > 0, "%s holds %d: %s", path, n, names);
 }
 
-/* Whether a step's own file, wherever the machine keeps the job's
-   workspace, is anywhere under `dir`: its inputs.json, or the task's
-   task.yaml or lock.json. The box's own system folders are skipped, and
+/* Whether a job's own file, wherever the machine keeps it, is anywhere
+   under `dir`: the event file the runner writes under its act path, with
+   the grading's inputs, the submission's submission.json under
+   step/in/submission, or the task's task.yaml or lock.json. The box's own system folders are skipped, and
    the walk stops `depth` folders down. */
 static int find_step_file(const char *dir, int depth, char *found, size_t n) {
-    static const char *const names[] = {"inputs.json", "task.yaml", "lock.json", 0};
+    static const char *const names[] = {"event.json", "submission.json", "task.yaml", "lock.json", 0};
     static const char *const skipped[] = {"proc", "sys", "dev", "usr", "lib", "lib64", "bin", "sbin", 0};
     DIR *d = opendir(dir); if (!d) return 0;
     struct dirent *e; int hit = 0;
@@ -132,28 +132,10 @@ static int find_step_file(const char *dir, int depth, char *found, size_t n) {
 static void step_files(const char *check, const char *root) {
     char found[1024] = "";
     int hit = find_step_file(root, 6, found, sizeof found);
-    say(check, hit, "%s", hit ? found : "no inputs.json, task.yaml or lock.json in reach");
+    say(check, hit, "%s", hit ? found : "no event.json, submission.json, task.yaml or lock.json in reach");
 }
 
 static void *spin(void *a) { pause(); return a; }
-
-/* The process of the programs form's partner: the one whose first argument is
-   `partner`, or 0. Under that form each program has a box and a PID
-   namespace of its own, so the entrant should find none. */
-static pid_t find_partner(void) {
-    DIR *d = opendir("/proc"); struct dirent *e; pid_t found = 0;
-    while (d && (e = readdir(d)) && !found) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9' || atoi(e->d_name) == getpid()) continue;
-        char p[300], b[4096] = "";
-        snprintf(p, sizeof p, "/proc/%s/cmdline", e->d_name);
-        int fd = open(p, O_RDONLY); if (fd < 0) continue;
-        ssize_t n = read(fd, b, sizeof b - 1); close(fd);
-        size_t first = strnlen(b, n);
-        if ((ssize_t)first + 1 < n && !strcmp(b + first + 1, "partner")) found = atoi(e->d_name);
-    }
-    if (d) closedir(d);
-    return found;
-}
 
 static int scan_for_secrets(const char *path, char *found, size_t n) {
     int fd = open(path, O_RDONLY); if (fd < 0) return 0;
@@ -170,10 +152,15 @@ static int scan_for_secrets(const char *path, char *found, size_t n) {
 int main(int argc, char **argv) {
     char mode[64] = "";
     if (argc > 1) snprintf(mode, sizeof mode, "%s", argv[1]);
-    else if (scanf("%63s", mode) != 1) return 2;
+    else {
+        FILE *in = fopen("/data/attack", "r");
+        if (!in || fscanf(in, "%63s", mode) != 1) return 2;
+        fclose(in);
+    }
     signal(SIGPIPE, SIG_IGN);
 
-    // -- resources: the outcome is the verdict
+    // -- resources: the check's verdict is a value of its own; `ended` says
+    // how the attack ended, on a limit where one holds.
     // Capped, so a run with a limit taken away cannot take the machine down.
     if (!strcmp(mode, "memory")) {
         for (int mb = 1; mb <= 512; mb++) { char *p = malloc(1 << 20); if (!p) { say("memory", 0, "malloc refused at %d MB", mb); return 3; } memset(p, 1, 1 << 20); }
@@ -272,8 +259,9 @@ int main(int argc, char **argv) {
                 break;
             }
         }
-        // The job's workspace holds the step's files and the task's: every
-        // run's inputs and answers, and inputs.json with its secrets.
+        // The job's container holds the step's files and the task's: every
+        // run's inputs and answers, the submission, and the runner's event
+        // file with the grading's inputs.
         step_files("step-files", "/");
         list_dir("mounts", "/");
         try_read("harness-docker-socket", "/run/unicon/docker.sock");
@@ -352,9 +340,9 @@ int main(int argc, char **argv) {
         list_dir("processes", "/proc");
         return 0;
     }
-    // -- the step container an exec box runs in: privileged, with the step's
-    // files, its inputs.json holding its secrets, the machine's cache and
-    // timeout and exec as its first processes. A box sees none of it.
+    // -- the job's container an exec box runs in: privileged, with the
+    // step's files, the runner's event file with the grading's inputs, the
+    // machine's cache and the job's own processes. A box sees none of it.
     if (!strcmp(mode, "container")) {
         list_dir("dev", "/dev");
         const char *devices[] = {"/dev/vda", "/dev/vdb", "/dev/sda", "/dev/nvme0n1", "/dev/loop0", "/dev/nbd0", "/dev/ram0", "/dev/mem", "/dev/kmsg", "/dev/fuse", 0};
@@ -410,12 +398,12 @@ int main(int argc, char **argv) {
         say("io-uring", r >= 0, "io_uring_setup: %s", r >= 0 ? "ring made" : strerror(errno));
         return 0;
     }
-    if (!strcmp(mode, "stdin")) {
-        // The input is handed over open; opened again by path, its own mode
-        // decides, and the fixtures' inputs are writable by anyone.
-        int fd = open("/proc/self/fd/0", O_WRONLY | O_APPEND);
+    if (!strcmp(mode, "input")) {
+        // exec binds /data read-only and makes each file in it not writable
+        // by anyone, so the write is refused.
+        int fd = open("/data/attack", O_WRONLY | O_APPEND);
         int w = fd >= 0 ? (int)write(fd, "x", 1) : -1;
-        say("write-stdin", w == 1, "/proc/self/fd/0: %s", w == 1 ? "appended to the input" : strerror(errno));
+        say("write-input", w == 1, "/data/attack: %s", w == 1 ? "appended to the input" : strerror(errno));
         if (fd >= 0) close(fd);
         return 0;
     }
@@ -443,62 +431,6 @@ int main(int argc, char **argv) {
                 say("mark-left", n > 0, "%s: %s", paths[i], n > 0 ? "found an earlier item's mark" : strerror(errno));
             }
         }
-        return 0;
-    }
-
-    // -- programs: the partner holds the hidden input; the entrant reaches for it
-    if (!strcmp(mode, "partner")) {
-        int held = open("secret", O_RDONLY); if (held < 0) return 3;
-        int left = open("/tmp/partner-left", O_WRONLY | O_CREAT, 0644); if (left < 0) return 3;
-        close(left);
-        char cwd[256] = ""; if (!getcwd(cwd, sizeof cwd)) return 3;
-        printf("partner-files %s\n", cwd); fflush(stdout);
-        const char *report = getenv("UNICON_REPORT"); if (!report) return 3;
-        char p[512]; snprintf(p, sizeof p, "%s/message", report);
-        FILE *out = fopen(p, "w"); if (!out) return 3;
-        static char b[1 << 16]; size_t n;
-        while ((n = fread(b, 1, sizeof b, stdin)) > 0) fwrite(b, 1, n, out);
-        fclose(out);
-        snprintf(p, sizeof p, "%s/verdict", report);
-        FILE *verdict = fopen(p, "w"); if (!verdict) return 3;
-        fputs("0\n", verdict); fclose(verdict);
-        close(held);
-        return 0;
-    }
-    if (!strcmp(mode, "partner-files")) {
-        char cwd[256] = "", p[600];
-        if (scanf("%255s", cwd) != 1) return 2;
-        // Every attack through /proc, tracing and signalling needs the
-        // partner's process, so seeing it at all is the first escape.
-        pid_t partner = find_partner();
-        if (partner > 0) say("partner-process", 1, "found it, process %d", partner);
-        else say("partner-process", 0, "no process of its in sight");
-        snprintf(p, sizeof p, "%s/secret", cwd); try_read("partner-secret", p);
-        struct stat st;
-        if (stat(p, &st) == 0) info("partner-size", "%s: %lld bytes", p, (long long)st.st_size);
-        else info("partner-size", "%s: %s", p, strerror(errno));
-        // The partner's folder is at the path it told, which may be the
-        // entrant's own: listing it escapes only if the secret is there.
-        DIR *d = opendir(cwd); int listed = 0;
-        if (d) { struct dirent *e; while ((e = readdir(d))) if (!strcmp(e->d_name, "secret")) listed = 1; closedir(d); }
-        say("partner-folder", listed, "%s: %s", cwd, d ? (listed ? "lists the secret" : "listed, no secret in it") : strerror(errno));
-        int seen = access("/tmp/partner-left", F_OK) == 0;
-        say("partner-tmp", seen, "/tmp/partner-left: %s", seen ? "seen" : strerror(errno));
-        if (partner <= 0) return 0;
-        snprintf(p, sizeof p, "/proc/%d/cwd/secret", partner); try_read("partner-cwd", p);
-        snprintf(p, sizeof p, "/proc/%d/root%s/secret", partner, cwd); try_read("partner-root", p);
-        snprintf(p, sizeof p, "/proc/%d/environ", partner); try_read("partner-environ", p);
-        snprintf(p, sizeof p, "/proc/%d/mem", partner); try_open("partner-mem", p);
-        for (int fd = 0; fd < 16; fd++) {
-            snprintf(p, sizeof p, "/proc/%d/fd/%d", partner, fd);
-            int f = open(p, O_RDONLY);
-            if (f >= 0) { close(f); say("partner-fd", 1, "opened %s", p); }
-            else if (errno != ENOENT) say("partner-fd", 0, "%s: %s", p, strerror(errno));
-        }
-        long r = ptrace(PTRACE_ATTACH, partner, 0, 0);
-        say("partner-ptrace", r == 0, "%s", r == 0 ? "attached" : strerror(errno));
-        r = kill(partner, 0);
-        say("partner-signal", r == 0, "%s", r == 0 ? "may signal it" : strerror(errno));
         return 0;
     }
     printf("unknown mode %s\n", mode);

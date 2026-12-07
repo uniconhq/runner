@@ -3,8 +3,8 @@ that drifts from its schema is the first warning that the forge and the steps
 it runs have parted company.
 
 `CONTRACTS` maps each contract to the examples that exercise it. The primitive
-contract describes three documents, inputs.json, outputs.json and the
-primitive.yaml declaration, so each of its examples is checked against the
+contract describes two documents, outputs.json and the primitive.yaml
+declaration, so each of its examples is checked against the
 branch it is an instance of, and a branch's fields are exercised by its
 examples together. An example is JSON, or YAML when its name ends in .yaml,
 read as the forge reads a definition file (core_yaml.py).
@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
+from referencing import Registry, Resource
 
 import core_yaml
 
@@ -30,15 +31,15 @@ SCHEMA_VERSION = 6
 """The version the result, submission and primitive contracts are at."""
 
 CONTRACTS: dict[str, list[tuple[str, str | None]]] = {
-    "result": [("result-v6.json", "result_v6")],
+    "result": [
+        ("result-v6.json", "result_v6"),
+        ("result-v6-packages.json", "result_v6"),
+    ],
     "submission": [("submission-v6.json", None)],
     "primitive": [
-        ("primitive-inputs.json", "inputs_file"),
         ("primitive-outputs.json", "outputs_file"),
         ("primitive-outputs-error.json", "outputs_file"),
-        ("primitive-v6-inputs-batch.json", "inputs_file"),
         ("primitive-v6-outputs-batch.json", "outputs_file"),
-        ("primitive-v6-programs-inputs-batch.json", "inputs_file"),
         ("primitive-v6-programs-outputs-batch.json", "outputs_file"),
         ("primitive.yaml", "declaration"),
         ("primitive-v6.yaml", "declaration"),
@@ -50,10 +51,15 @@ CONTRACTS: dict[str, list[tuple[str, str | None]]] = {
 
 
 def main() -> int:
+    # Each schema by its $id, so one may use another's definitions.
+    registry: Registry[Any] = Registry().with_resources(
+        (schema["$id"], Resource.from_contents(schema))
+        for schema in (_read(SCHEMAS / f"{name}.schema.json") for name in CONTRACTS)
+    )
     faults = [
         fault
         for name, examples in CONTRACTS.items()
-        for fault in _check(name, examples)
+        for fault in _check(name, examples, registry)
     ]
 
     for fault in faults:
@@ -65,11 +71,15 @@ def main() -> int:
     return 0
 
 
-def _check(name: str, examples: list[tuple[str, str | None]]) -> list[str]:
+def _check(
+    name: str, examples: list[tuple[str, str | None]], registry: Registry[Any]
+) -> list[str]:
     schema = _read(SCHEMAS / f"{name}.schema.json")
     Draft202012Validator.check_schema(schema)
     faults = _version_pinned(name, schema)
-    validator = Draft202012Validator(schema, format_checker=FormatChecker())
+    validator = Draft202012Validator(
+        schema, registry=registry, format_checker=FormatChecker()
+    )
 
     exercised: dict[str | None, set[str]] = {}
     for example_name, branch in examples:
@@ -82,7 +92,9 @@ def _check(name: str, examples: list[tuple[str, str | None]]) -> list[str]:
             for error in validator.iter_errors(example)
         ]
         if branch is not None:
-            faults += _branch_mismatch(name, example_name, branch, schema, example)
+            faults += _branch_mismatch(
+                name, example_name, branch, schema, example, registry
+            )
         exercised.setdefault(branch, set()).update(_document_fields(example))
 
     for branch, present in exercised.items():
@@ -92,14 +104,19 @@ def _check(name: str, examples: list[tuple[str, str | None]]) -> list[str]:
 
 
 def _branch_mismatch(
-    name: str, example_name: str, branch: str, schema: Any, example: Any
+    name: str,
+    example_name: str,
+    branch: str,
+    schema: Any,
+    example: Any,
+    registry: Registry[Any],
 ) -> list[str]:
     """An example listed for one branch must be an instance of that branch, not
     only of the root: a declaration that happened to validate as an outputs file
     would exercise the wrong fields.
     """
-    node = {"$defs": schema["$defs"], "$ref": f"#/$defs/{branch}"}
-    if Draft202012Validator(node).is_valid(example):
+    node = {"$ref": f"{schema['$id']}#/$defs/{branch}"}
+    if Draft202012Validator(node, registry=registry).is_valid(example):
         return []
     return [
         f"examples/{example_name} is listed as {branch} of "

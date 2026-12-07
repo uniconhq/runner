@@ -1,5 +1,5 @@
-"""check_declaration.py against a primitive repository laid out as each
-primitive-<name> repo is: primitive.yaml at the root, with no image line.
+"""check_declaration.py against a primitive repository laid out as
+primitive-exec is: primitive.yaml at the root, naming no image.
 """
 
 from __future__ import annotations
@@ -17,17 +17,17 @@ REPO_ROOT = Path(__file__).parents[2]
 DECLARATION = """\
 schema_version: 6
 command: [/usr/local/bin/exec]
-batch: false
+source_builds: {time_ms: 60000, memory_mb: 256, c_memory_mb: 1216}
 limits:
-  {time_ms: 60000, cpu_ms: 60000, memory_mb: 1024, pids: 128, output_mb: 64, gpus: 0}
+  {time_ms: 60000, memory_mb: 1024, pids: 128, output_mb: 64, gpus: 0}
 inputs:
-  source: {type: folder, runs: true}
+  program: {type: folder, runs: true}
   entry: {type: text, optional: true}
   language: {type: enum, options: [python, c, cpp, java]}
 outputs:
   binary: {type: file}
   compile_log: {type: text}
-  outcome: {type: outcome}
+  outcome: {type: outcome, outcomes: {finished: green}}
 """
 
 
@@ -39,15 +39,30 @@ def schema() -> dict[str, Any]:
     return document
 
 
+FORM_KEYS = ("outputs_from", "limits", "limits_from", "inputs", "outputs")
+
+
+def formed(text: str) -> str:
+    """A declaration written as one form's keys at the top, with each of
+    those keys moved under `forms/one`; one with forms as it is."""
+    if "\nforms:\n" in f"\n{text}":
+        return text
+    top: list[str] = []
+    form: list[str] = []
+    into = top
+    for line in text.splitlines(keepends=True):
+        if line.strip() and not line[0].isspace():
+            into = form if line.split(":")[0] in FORM_KEYS else top
+        into.append(f"    {line}" if into is form and line.strip() else line)
+    return "".join(top) + "forms:\n  one:\n" + "".join(form)
+
+
 def _repo(tmp_path: Path, declaration: str) -> Path:
-    (tmp_path / "primitive.yaml").write_text(declaration, encoding="utf-8")
+    (tmp_path / "primitive.yaml").write_text(formed(declaration), encoding="utf-8")
     return tmp_path
 
 
-def test_a_declaration_without_an_image_conforms(
-    schema: dict[str, Any], tmp_path: Path
-) -> None:
-    """The placeholder digest stands in for the image bootstrap writes."""
+def test_a_declaration_conforms(schema: dict[str, Any], tmp_path: Path) -> None:
     assert check_declaration.problems(schema, _repo(tmp_path, DECLARATION)) == []
 
 
@@ -59,25 +74,23 @@ def test_an_option_yaml_1_1_would_read_as_false_is_the_text_no(
     """
     text = DECLARATION.replace("[python, c, cpp, java]", "[yes, no, on, NO]")
     assert check_declaration.problems(schema, _repo(tmp_path, text)) == []
-    assert check_declaration.load_declaration(tmp_path)["inputs"]["language"][
-        "options"
-    ] == ["yes", "no", "on", "NO"]
+    form = check_declaration.load_declaration(tmp_path)["forms"]["one"]
+    assert form["inputs"]["language"]["options"] == ["yes", "no", "on", "NO"]
 
 
 def test_a_key_given_twice_is_a_problem(schema: dict[str, Any], tmp_path: Path) -> None:
-    text = DECLARATION + "batch: true\n"
+    text = DECLARATION + "command: [x]\n"
     assert check_declaration.problems(schema, _repo(tmp_path, text)) == [
-        "(top): does not parse as YAML: the key 'batch' is given twice"
+        "(top): does not parse as YAML: the key 'command' is given twice"
     ]
 
 
 def test_an_image_line_is_refused(schema: dict[str, Any], tmp_path: Path) -> None:
-    """The image comes from the release manifest, never from the repo file."""
+    """Deploy picks the image, never the declaration."""
     text = DECLARATION + "image: ghcr.io/x/y@sha256:" + "1" * 64 + "\n"
     found = check_declaration.problems(schema, _repo(tmp_path, text))
-    assert found == [
-        "primitive.yaml has an image line; the release manifest supplies it"
-    ]
+    assert len(found) == 1
+    assert "'image' was unexpected" in found[0]
 
 
 def test_a_declaration_without_a_command_is_refused(
@@ -112,7 +125,8 @@ def test_a_primitive_and_its_ports_may_say_what_they_are_for(
         )
         .replace("{type: file}", "{type: file, description: The program built.}")
         .replace(
-            "{type: outcome}", "{type: outcome, description: Whether it compiled.}"
+            "{type: outcome, outcomes:",
+            "{type: outcome, description: Whether it compiled., outcomes:",
         )
     )
     assert check_declaration.problems(schema, _repo(tmp_path, text)) == []
@@ -135,17 +149,15 @@ def test_a_title_or_description_that_is_not_one_line_of_text_is_refused(
     assert line.split(":")[0] in found[0]
 
 
-def test_the_outcome_port_may_say_what_each_outcome_it_reports_means(
+def test_an_outcome_lists_each_word_it_may_give_with_its_colour(
     schema: dict[str, Any], tmp_path: Path
 ) -> None:
-    """Each outcome the step can report, with when, for the workflow editor."""
     text = DECLARATION.replace(
-        "outcome: {type: outcome}",
+        "outcome: {type: outcome, outcomes: {finished: green}}",
         "outcome:\n"
         "    type: outcome\n"
-        "    outcomes:\n"
-        "      accepted: the source compiles\n"
-        "      compile_error: it does not compile\n",
+        "    outcomes: {finished: green, compile_error: purple}\n"
+        "  verdict: {type: outcome, outcomes: {accepted: green, wrong_answer: red}}\n",
     )
     assert check_declaration.problems(schema, _repo(tmp_path, text)) == []
 
@@ -153,50 +165,60 @@ def test_the_outcome_port_may_say_what_each_outcome_it_reports_means(
 @pytest.mark.parametrize(
     "outcomes",
     [
-        "{skipped: it did not run}",
-        "{system_error: it broke}",
-        "{finished: it finished}",
-        "{accepted: ''}",
-        '{accepted: "two\\nlines"}',
+        "{Finished: green}",
+        "{time-limit: amber}",
+        "{finished: ''}",
+        "{finished: pink}",
+        "{finished: the source compiles}",
         "{}",
     ],
 )
-def test_outcomes_name_only_what_a_step_may_report_each_in_one_line(
+def test_outcomes_are_words_each_with_a_colour_of_the_set(
     schema: dict[str, Any], tmp_path: Path, outcomes: str
 ) -> None:
     text = DECLARATION.replace(
-        "outcome: {type: outcome}", f"outcome: {{type: outcome, outcomes: {outcomes}}}"
+        "outcome: {type: outcome, outcomes: {finished: green}}",
+        f"outcome: {{type: outcome, outcomes: {outcomes}}}",
     )
     found = check_declaration.problems(schema, _repo(tmp_path, text))
     assert len(found) == 1
     assert "outcome" in found[0]
 
 
-def test_outcomes_are_only_on_the_outcome_port(
-    schema: dict[str, Any], tmp_path: Path
+@pytest.mark.parametrize(
+    ("old", "new", "where"),
+    [
+        (
+            "compile_log: {type: text}",
+            "compile_log: {type: text, outcomes: {finished: green}}",
+            "compile_log",
+        ),
+        (
+            "compile_log: {type: text}",
+            "compile_log: {type: outcome}",
+            "compile_log",
+        ),
+        ("{type: outcome, outcomes: {finished: green}}", "{type: outcome}", "outcome"),
+    ],
+)
+def test_outcomes_are_listed_exactly_on_an_outcome(
+    schema: dict[str, Any], tmp_path: Path, old: str, new: str, where: str
 ) -> None:
-    text = DECLARATION.replace(
-        "compile_log: {type: text}",
-        "compile_log: {type: text, outcomes: {accepted: it compiled}}",
-    )
+    text = DECLARATION.replace(old, new)
+    assert text != DECLARATION
     found = check_declaration.problems(schema, _repo(tmp_path, text))
     assert len(found) == 1
-    assert "compile_log" in found[0]
+    assert where in found[0]
 
 
-ONCE = (
-    DECLARATION.replace("batch: false", "batch: true")
-    .replace("gpus: 0}", "gpus: 0, once_time_ms: 40000}")
-    .replace(
-        "compile_log: {type: text}\n  outcome: {type: outcome}",
-        "compile_log: {type: text, once: true}\n"
-        "  outcome:\n"
-        "    type: outcome\n"
-        "    once: [compile_error]\n"
-        "    outcomes:\n"
-        "      accepted: the program ran and passed\n"
-        "      compile_error: the source does not compile\n",
-    )
+ONCE = DECLARATION.replace("gpus: 0}", "gpus: 0, once_time_ms: 40000}").replace(
+    "compile_log: {type: text}\n"
+    "  outcome: {type: outcome, outcomes: {finished: green}}",
+    "compile_log: {type: text, once: true}\n"
+    "  outcome:\n"
+    "    type: outcome\n"
+    "    once: [compile_error]\n"
+    "    outcomes: {finished: green, compile_error: purple}\n",
 )
 
 
@@ -208,13 +230,6 @@ def test_a_batch_step_may_say_what_it_gives_once_for_every_item(
     """
     assert ONCE != DECLARATION
     assert check_declaration.problems(schema, _repo(tmp_path, ONCE)) == []
-
-
-def test_once_outcomes_may_be_given_without_a_list_of_outcomes(
-    schema: dict[str, Any], tmp_path: Path
-) -> None:
-    text = ONCE.split("    outcomes:\n")[0]
-    assert check_declaration.problems(schema, _repo(tmp_path, text)) == []
 
 
 @pytest.mark.parametrize(
@@ -242,9 +257,9 @@ def test_a_once_key_that_breaks_a_rule_is_refused(
 def test_a_once_outcome_the_port_does_not_list_is_named(
     schema: dict[str, Any], tmp_path: Path
 ) -> None:
-    text = ONCE.replace("once: [compile_error]", "once: [compile_error, runtime_error]")
+    text = ONCE.replace("once: [compile_error]", "once: [compile_error, crashed]")
     assert check_declaration.problems(schema, _repo(tmp_path, text)) == [
-        "outputs/outcome/once: runtime_error is not among its outcomes"
+        "forms/one/outputs/outcome/once: crashed is not among its outcomes"
     ]
 
 
@@ -256,7 +271,7 @@ def test_a_once_outcome_is_checked_in_each_form(
         "      manifest: {type: file, runs: false}\n"
         "      time_limit: {type: number}\n"
         "    outputs:\n"
-        "      outcome: {type: outcome}",
+        "      outcome: {type: outcome, outcomes: {finished: green}}",
         "      program: {type: file, runs: true}\n"
         "      manifest: {type: file, runs: false}\n"
         "      time_limit: {type: number}\n"
@@ -264,7 +279,7 @@ def test_a_once_outcome_is_checked_in_each_form(
         "      outcome:\n"
         "        type: outcome\n"
         "        once: [compile_error]\n"
-        "        outcomes: {accepted: it passed}",
+        "        outcomes: {finished: green}",
     )
     assert text != FORMS
     assert check_declaration.problems(schema, _repo(tmp_path, text)) == [
@@ -279,31 +294,39 @@ def test_a_file_input_without_its_runs_mark_is_refused(
     assert check_declaration.problems(schema, _repo(tmp_path, text)) != []
 
 
+@pytest.mark.parametrize(
+    "line", ["entrypoint: [/usr/local/bin/compile]\n", "network: false\n"]
+)
 def test_a_field_the_contract_does_not_know_is_refused(
-    schema: dict[str, Any], tmp_path: Path
+    schema: dict[str, Any], tmp_path: Path, line: str
 ) -> None:
-    text = DECLARATION + "entrypoint: [/usr/local/bin/compile]\n"
-    found = check_declaration.problems(schema, _repo(tmp_path, text))
+    found = check_declaration.problems(schema, _repo(tmp_path, DECLARATION + line))
     assert len(found) == 1
-    assert "entrypoint" in found[0]
+    assert line.split(":")[0] in found[0]
 
 
 DECLARATION_V6 = """\
 schema_version: 6
 command: [/usr/local/bin/exec]
-batch: true
+source_builds: {time_ms: 60000, memory_mb: 256, c_memory_mb: 1216}
 cache: true
 limits:
-  {time_ms: 5000, cpu_ms: 5000, memory_mb: 256, pids: 128, output_mb: 64, gpus: 0}
+  {time_ms: 5000, memory_mb: 256, pids: 128, output_mb: 64, gpus: 0}
+limits_from:
+  time_ms: [{input: cpu, scale: 2000}, {input: wall, add: 3000}]
+  memory_mb: [{input: language, values: {c: 256, kotlin: 1536}, add: 64}]
 outputs_from: manifest
 inputs:
-  program: {type: file, runs: true}
-  files: {type: named_files, runs: false, optional: true, names: [output, answer]}
+  program: {type: folder, many: true, runs: true}
+  language: {type: enum, options: [c, kotlin]}
+  files: {type: named_files, runs: false, optional: true}
   manifest: {type: file, runs: false}
+  cpu: {type: number, optional: true, default: 2}
+  wall: {type: number, optional: true, default_from: {input: cpu, scale: 2, add: 1}}
 outputs:
   time_ms: {type: number, better: lower, at_least: 0}
   score: {type: number, better: higher, at_least: 0, at_most: 1}
-  outcome: {type: outcome}
+  outcome: {type: outcome, outcomes: {finished: green}}
 """
 
 
@@ -318,10 +341,25 @@ def test_a_version_6_declaration_with_each_new_key_conforms(
     [
         ("better: lower", "better: faster"),
         ("at_least: 0, at_most: 1", "at_least: 2, at_most: 1"),
-        ("names: [output, answer]", "names: [../x]"),
         ("schema_version: 6", "schema_version: 5"),
         ("schema_version: 6\n", ""),
         ("cache: true", "cache: sometimes"),
+        ("  cpu: {type: number,", "  cpu: {type: number, many: true,"),
+        ("many: true", "many: yes please"),
+        ("optional: true, default: 2", "default: 2"),
+        ("  wall: {type: number,", "  wall: {type: text, default: 2,"),
+        ("optional: true, default_from:", "default_from:"),
+        ("optional: true, default_from:", "optional: true, default: 3, default_from:"),
+        ("scale: 2, add: 1}", "scale: 0, add: 1}"),
+        ("scale: 2, add: 1}", "add: 1}"),
+        ("[{input: cpu, scale: 2000}, {input: wall, add: 3000}]", "[]"),
+        ("values: {c: 256, kotlin: 1536}", "values: {}"),
+        ("values: {c: 256, kotlin: 1536}", "values: {c: -1, kotlin: 1536}"),
+        ("{input: wall, add: 3000}", "{input: wall, max: programs.wall}"),
+        (
+            "[{input: cpu, scale: 2000}, {input: wall, add: 3000}]",
+            "{input: cpu, scale: 2000}",
+        ),
     ],
 )
 def test_a_version_6_declaration_that_breaks_a_rule_is_refused(
@@ -332,12 +370,56 @@ def test_a_version_6_declaration_that_breaks_a_rule_is_refused(
     assert check_declaration.problems(schema, _repo(tmp_path, text)) != []
 
 
+@pytest.mark.parametrize(
+    ("old", "new", "problem"),
+    [
+        (
+            "{input: wall, add: 3000}",
+            "{input: walls, add: 3000}",
+            "forms/one/limits_from/time_ms/1/input: the declaration has no number "
+            "input walls",
+        ),
+        (
+            "{input: language, values:",
+            "{input: cpu, values:",
+            "forms/one/limits_from/memory_mb/0/input: the declaration has no enum "
+            "input cpu",
+        ),
+        (
+            "{c: 256, kotlin: 1536}",
+            "{c: 256, java: 1536}",
+            "forms/one/limits_from/memory_mb/0/values: names other than the options "
+            "of language",
+        ),
+    ],
+)
+def test_a_limit_names_an_input_of_its_kind(
+    schema: dict[str, Any], tmp_path: Path, old: str, new: str, problem: str
+) -> None:
+    """A limit follows a number input, or an enum whose every option
+    `values` gives a number."""
+    text = DECLARATION_V6.replace(old, new)
+    assert text != DECLARATION_V6
+    assert check_declaration.problems(schema, _repo(tmp_path, text)) == [problem]
+
+
+def test_a_default_from_names_a_number_input_beside_it(
+    schema: dict[str, Any], tmp_path: Path
+) -> None:
+    text = DECLARATION_V6.replace(
+        "{input: cpu, scale: 2, add: 1}", "{input: files, scale: 2, add: 1}"
+    )
+    assert check_declaration.problems(schema, _repo(tmp_path, text)) == [
+        "forms/one/inputs/wall/default_from/input: no number input files beside it"
+    ]
+
+
 def test_bounds_that_cross_are_named(schema: dict[str, Any], tmp_path: Path) -> None:
     text = DECLARATION_V6.replace(
         "at_least: 0, at_most: 1", "at_least: 2.5, at_most: 1"
     )
     assert check_declaration.problems(schema, _repo(tmp_path, text)) == [
-        "outputs/score: at_least 2.5 is above at_most 1"
+        "forms/one/outputs/score: at_least 2.5 is above at_most 1"
     ]
 
 
@@ -347,7 +429,7 @@ def test_a_bound_that_is_not_finite_is_named(
 ) -> None:
     text = DECLARATION_V6.replace("at_most: 1", f"at_most: {bound}")
     [found] = check_declaration.problems(schema, _repo(tmp_path, text))
-    assert found.startswith("outputs/score/at_most: ")
+    assert found.startswith("forms/one/outputs/score/at_most: ")
     assert found.endswith(" is not a finite number")
 
 
@@ -359,18 +441,21 @@ def test_equal_bounds_conform(schema: dict[str, Any], tmp_path: Path) -> None:
 DECLARATION_PROGRAMS = """\
 schema_version: 6
 command: [/usr/local/bin/exec]
-batch: true
+source_builds: {time_ms: 60000, memory_mb: 256, c_memory_mb: 1216}
 limits:
-  {time_ms: 4000, cpu_ms: 4000, memory_mb: 512, pids: 1056, output_mb: 64, gpus: 0}
+  {time_ms: 4000, memory_mb: 512, pids: 1056, output_mb: 64, gpus: 0}
 limits_from:
-  time_ms: {max: programs.time_limit, scale: 4000, add: 6000}
-  memory_mb: {sum: programs.memory_limit, add: 512}
+  time_ms: [{max: programs.time_limit, scale: 4000, add: 6000}]
+  memory_mb:
+    - {sum: programs.memory_limit, add: 512}
+    - {max: programs.language, values: {c: 256, kotlin: 1536}, add: 64}
 outputs_from: programs
 inputs:
   programs:
     type: programs
     inputs:
-      source: {type: folder, runs: true}
+      program: {type: folder, runs: true}
+      language: {type: enum, options: [c, kotlin]}
       files: {type: named_files, runs: false, optional: true}
       time_limit: {type: number}
       memory_limit: {type: number}
@@ -378,12 +463,12 @@ inputs:
       stops_others: {type: boolean, optional: true}
     outputs:
       time_ms: {type: number, better: lower, at_least: 0, at_most: 100}
-      ended: {type: enum, options: [finished, time_limit]}
+      ended: {type: outcome, outcomes: {finished: green, time_limit: amber}}
       stopped_by: {type: text, optional: true}
   links: {type: links, optional: true}
 outputs:
   facts: {type: file}
-  outcome: {type: outcome}
+  outcome: {type: outcome, outcomes: {finished: green}}
 """
 
 
@@ -403,21 +488,21 @@ def test_a_declaration_with_programs_conforms(
         ("max: programs.time_limit", "input: programs.time_limit"),
         ("max: programs.time_limit,", "max: programs.time_limit, input: x,"),
         ("max: programs.time_limit", "max: time_limit"),
-        ("      source: {type: folder, runs: true}", "      inner: {type: links}"),
+        ("      program: {type: folder, runs: true}", "      inner: {type: links}"),
         (
             "  links: {type: links, optional: true}",
             "  links: {type: links, runs: true}",
         ),
         ("  facts: {type: file}", "  facts: {type: file, inputs: {}}"),
         ("      manifest: {type: file, runs: false, optional: true}\n", ""),
-        ("      source: {type: folder, runs: true}\n", ""),
+        ("      program: {type: folder, runs: true}\n", ""),
         (
-            "      source: {type: folder, runs: true}",
-            "      source: {type: folder, runs: false}",
+            "      program: {type: folder, runs: true}",
+            "      program: {type: folder, runs: false}",
         ),
         (
-            "      source: {type: folder, runs: true}",
-            "      source: {type: file, runs: true}",
+            "      program: {type: folder, runs: true}",
+            "      program: {type: file, runs: true}",
         ),
     ],
 )
@@ -435,22 +520,47 @@ def test_a_declaration_with_programs_that_breaks_a_rule_is_refused(
         (
             "sum: programs.memory_limit",
             "sum: links.memory_limit",
-            "limits_from/memory_mb/sum: links is not a programs port",
+            "forms/one/limits_from/memory_mb/0/sum: links is not a programs port",
         ),
         (
             "max: programs.time_limit",
             "max: programs.files",
-            "limits_from/time_ms/max: programs has no number input files",
+            "forms/one/limits_from/time_ms/0/max: programs has no number input files",
         ),
         (
             "max: programs.time_limit",
             "max: programs.wall",
-            "limits_from/time_ms/max: programs has no number input wall",
+            "forms/one/limits_from/time_ms/0/max: programs has no number input wall",
+        ),
+        (
+            "max: programs.time_limit",
+            "max: programs.language",
+            "forms/one/limits_from/time_ms/0/max: programs has no number input "
+            "language",
+        ),
+        (
+            "max: programs.language",
+            "max: programs.memory_limit",
+            "forms/one/limits_from/memory_mb/1/max: programs has no enum input "
+            "memory_limit",
+        ),
+        (
+            "{c: 256, kotlin: 1536}",
+            "{c: 256}",
+            "forms/one/limits_from/memory_mb/1/values: names other than the options "
+            "of language",
+        ),
+        (
+            "{c: 256, kotlin: 1536}",
+            "{c: 256, kotlin: 1536, rust: 512}",
+            "forms/one/limits_from/memory_mb/1/values: names other than the options "
+            "of language",
         ),
         (
             "at_least: 0, at_most: 100",
             "at_least: 200, at_most: 100",
-            "inputs/programs/outputs/time_ms: at_least 200 is above at_most 100",
+            "forms/one/inputs/programs/outputs/time_ms: at_least 200 is above "
+            "at_most 100",
         ),
     ],
 )
@@ -466,10 +576,10 @@ def test_two_programs_ports_are_named(schema: dict[str, Any], tmp_path: Path) ->
     text = DECLARATION_PROGRAMS.replace(
         "  links: {type: links, optional: true}",
         "  links: {type: links, optional: true}\n  more: {type: programs, "
-        "inputs: {source: {type: folder, runs: true}}, outputs: {}}",
+        "inputs: {program: {type: folder, runs: true}}, outputs: {}}",
     )
     found = check_declaration.problems(schema, _repo(tmp_path, text))
-    assert "inputs: programs, more are each a programs port" in found
+    assert "forms/one/inputs: programs, more are each a programs port" in found
 
 
 def test_a_programs_port_must_be_named_programs(
@@ -479,7 +589,7 @@ def test_a_programs_port_must_be_named_programs(
         "outputs_from: programs\n", ""
     )
     found = check_declaration.problems(schema, _repo(tmp_path, text))
-    assert "inputs/players: a programs port must be named programs" in found
+    assert "forms/one/inputs/players: a programs port must be named programs" in found
 
 
 def test_a_programs_port_needs_outputs_from_programs(
@@ -487,7 +597,8 @@ def test_a_programs_port_needs_outputs_from_programs(
 ) -> None:
     text = DECLARATION_PROGRAMS.replace("outputs_from: programs\n", "")
     assert check_declaration.problems(schema, _repo(tmp_path, text)) == [
-        "outputs_from: a declaration with a programs port needs outputs_from: programs"
+        "forms/one/outputs_from: a declaration with a programs port needs "
+        "outputs_from: programs"
     ]
 
 
@@ -499,7 +610,7 @@ def test_links_without_a_programs_port_are_named(
         "  manifest: {type: file, runs: false}\n  links: {type: links}\n",
     )
     assert check_declaration.problems(schema, _repo(tmp_path, text)) == [
-        "inputs/links: links with no programs port to link"
+        "forms/one/inputs/links: links with no programs port to link"
     ]
 
 
@@ -513,48 +624,61 @@ def test_the_command_line_names_the_schema_and_the_repo(
     _repo(repo, DECLARATION)
     assert check_declaration.main(["", str(schema_file), str(repo)]) == 0
     (repo / "primitive.yaml").write_text(
-        DECLARATION.replace("batch: false", "batch: maybe"), encoding="utf-8"
+        formed(DECLARATION) + "cache: maybe\n", encoding="utf-8"
     )
     assert check_declaration.main(["", str(schema_file), str(repo)]) == 1
-    assert "primitive.yaml: batch:" in capsys.readouterr().err
+    assert "primitive.yaml: cache:" in capsys.readouterr().err
     assert check_declaration.main(["", str(schema_file)]) == 2
 
 
 FORMS = """\
 schema_version: 6
 command: [/usr/local/bin/exec]
-batch: true
+source_builds: {time_ms: 60000, memory_mb: 256, c_memory_mb: 1216}
 forms:
   one:
     description: Runs one program.
     outputs_from: manifest
-    limits: {time_ms: 1, cpu_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}
+    limits: {time_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}
     limits_from:
-      time_ms: {input: time_limit, scale: 2000, add: 3000}
+      time_ms: [{input: time_limit, scale: 2000, add: 3000}]
     inputs:
       program: {type: file, runs: true}
       manifest: {type: file, runs: false}
       time_limit: {type: number}
     outputs:
-      outcome: {type: outcome}
+      outcome: {type: outcome, outcomes: {finished: green}}
   programs:
     description: Runs several programs.
     outputs_from: programs
-    limits: {time_ms: 1, cpu_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}
+    limits: {time_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}
     limits_from:
-      time_ms: {max: programs.time_limit, scale: 4000, add: 6000}
+      time_ms: [{max: programs.time_limit, scale: 4000, add: 6000}]
     inputs:
       programs:
         type: programs
         inputs:
-          source: {type: folder, runs: true}
+          program: {type: folder, runs: true}
           time_limit: {type: number}
           manifest: {type: file, runs: false}
         outputs:
           time_ms: {type: number, better: lower, at_least: 0}
     outputs:
-      outcome: {type: outcome}
+      outcome: {type: outcome, outcomes: {finished: green}}
 """
+
+
+def test_a_declaration_without_forms_is_refused(
+    schema: dict[str, Any], tmp_path: Path
+) -> None:
+    text = (
+        "schema_version: 6\n"
+        "command: [/usr/local/bin/exec]\n"
+        "source_builds: {time_ms: 60000, memory_mb: 256, c_memory_mb: 1216}\n"
+    )
+    (tmp_path / "primitive.yaml").write_text(text, encoding="utf-8")
+    found = check_declaration.problems(schema, tmp_path)
+    assert found == ["(top): 'forms' is a required property"]
 
 
 def test_a_two_form_declaration_conforms(
@@ -566,7 +690,7 @@ def test_a_two_form_declaration_conforms(
 def test_a_form_key_at_the_top_beside_forms_is_refused(
     schema: dict[str, Any], tmp_path: Path
 ) -> None:
-    text = FORMS.replace("batch: true\n", "batch: true\nlimits: {time_ms: 1}\n")
+    text = FORMS + "limits: {time_ms: 1}\n"
     found = check_declaration.problems(schema, _repo(tmp_path, text))
     assert any("limits" in problem for problem in found)
 
@@ -579,21 +703,22 @@ def test_two_forms_a_step_could_fit_both_of_are_refused(
     text = """\
 schema_version: 6
 command: [/usr/local/bin/exec]
+source_builds: {time_ms: 60000, memory_mb: 256, c_memory_mb: 1216}
 forms:
   one:
-    limits: {time_ms: 1, cpu_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}
+    limits: {time_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}
     inputs:
       shared: {type: text}
       extra: {type: text, optional: true}
     outputs:
-      outcome: {type: outcome}
+      outcome: {type: outcome, outcomes: {finished: green}}
   other:
-    limits: {time_ms: 1, cpu_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}
+    limits: {time_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}
     inputs:
       shared: {type: text, optional: true}
       extra: {type: text, optional: true}
     outputs:
-      outcome: {type: outcome}
+      outcome: {type: outcome, outcomes: {finished: green}}
 """
     found = check_declaration.problems(schema, _repo(tmp_path, text))
     assert found == ["forms/one, forms/other: a step giving shared fits both"]
@@ -607,11 +732,11 @@ def test_a_form_whose_inputs_are_a_part_of_anothers_is_told_apart(
     the program alone fits only the build form."""
     text = FORMS + (
         "  build:\n"
-        "    limits: {time_ms: 1, cpu_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, "
+        "    limits: {time_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, "
         "gpus: 0}\n"
         "    inputs:\n"
         "      program: {type: file, runs: true}\n"
         "    outputs:\n"
-        "      outcome: {type: outcome}\n"
+        "      outcome: {type: outcome, outcomes: {finished: green}}\n"
     )
     assert check_declaration.problems(schema, _repo(tmp_path, text)) == []

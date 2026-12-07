@@ -1,7 +1,7 @@
 [project]
 name = "unicon-runner"
 version = "0.13.0"
-description = "The step helper of Unicon's grading jobs, and the result, primitive and submission contracts."
+description = "The result, primitive and submission contracts of Unicon's gradings, and the worker image."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -17,16 +17,14 @@ Source = "https://github.com/uniconhq/runner"
 dev = [
     "mypy==2.3.1",
     "pytest==9.1.1",
-    "pyyaml==6.0.3",
     "ruamel-yaml==0.19.1",
     "ruff==0.16.7",
     "types-jsonschema==4.26.0.20260518",
-    "types-pyyaml==6.0.12.20250915",
 ]
 
 [tool.ruff]
 line-length = 88
-src = ["scripts", "images", "wrapper", "escape"]
+src = ["scripts", "images", "escape"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "N", "UP", "B", "A", "C4", "PTH", "RUF"]
@@ -34,16 +32,14 @@ select = ["E", "F", "I", "N", "UP", "B", "A", "C4", "PTH", "RUF"]
 [tool.mypy]
 python_version = "3.14"
 strict = true
-files = ["scripts", "images", "wrapper", "escape"]
-mypy_path = ["scripts", "wrapper"]
+files = ["scripts", "images", "escape"]
+mypy_path = ["scripts"]
 platform = "linux"
 
 [tool.pytest.ini_options]
 testpaths = [
     "scripts/declaration_tests",
-    "wrapper/step_tests",
     "escape/escape_tests",
 ]
-pythonpath = ["scripts", "wrapper"]
-addopts = "-q -m 'not docker'"
-markers = ["docker: runs against a real Docker daemon; `pytest -m docker`"]
+pythonpath = ["scripts"]
+addopts = "-q"

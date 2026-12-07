@@ -1,0 +1,23 @@
+{
+  "schema_version": 6,
+  "runs": [
+    {
+      "id": "r1",
+      "key": { "input": "tests/1.in", "answer": "tests/1.ans" },
+      "reports": {},
+      "outcomes": {},
+      "texts": {}
+    }
+  ],
+  "once": {
+    "reports": {},
+    "outcomes": {},
+    "texts": {},
+    "steps": { "build-compare": "finished", "packages-task-python": "compile_error" }
+  },
+  "error": null,
+  "run_log": null,
+  "packages": [
+    "the package typed-ast 1.5.5 did not build on this machine:\nerror: command 'gcc' failed: No such file or directory\n"
+  ]
+}

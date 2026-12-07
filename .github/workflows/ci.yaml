@@ -26,35 +26,9 @@ jobs:
       - run: uv run pytest
       # A schema change that forgets the examples is caught here, not at a grading.
       - run: uv run python scripts/check_contract_files.py
-      # The worker and step-helper images share one base by digest.
-      - name: The python base is one digest
-        run: |
-          found="$(grep -h '^FROM python' images/*/Dockerfile | cut -d' ' -f2 | sort -u)"
-          echo "$found"
-          test "$(echo "$found" | wc -l)" -eq 1
-
-  # unicon-step in the step helper image against a real daemon. The tests
-  # build the images they need.
-  docker:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
-        with:
-          version: "0.12.13"
-          enable-cache: true
-      - run: uv sync --locked
-      - run: docker version
-      - run: uv run pytest -m docker
 
   image:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        name: [worker, step-helper]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,14 +37,13 @@ jobs:
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          file: images/${{ matrix.name }}/Dockerfile
+          file: images/worker/Dockerfile
           push: false
           load: true
-          tags: unicon-${{ matrix.name }}:ci
+          tags: unicon-worker:ci
 
       # The worker carries a placeholder that names the image and exits 0.
       - name: The placeholder runs
-        if: matrix.name == 'worker'
         run: |
           output="$(docker run --rm unicon-worker:ci)"
           echo "$output"
@@ -78,13 +51,6 @@ jobs:
             "unicon-worker: placeholder"*) ;;
             *) echo "expected the placeholder line"; exit 1 ;;
           esac
-
-      # The standard actions run on the image's node, which must be node 20.
-      - name: The step helper has its tools
-        if: matrix.name == 'step-helper'
-        run: |
-          docker run --rm unicon-step-helper:ci sh -c \
-            'node --version | grep "^v20\." && git lfs version && curl --version && unicon-step 2>&1 | grep "^unicon-step: prepare or seal"'
 
   workflows:
     runs-on: ubuntu-latest

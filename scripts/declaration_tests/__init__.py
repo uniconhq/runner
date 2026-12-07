@@ -1,1 +1,1 @@
-"""The declaration check every primitive repository runs."""
+"""The declaration check primitive-exec runs."""

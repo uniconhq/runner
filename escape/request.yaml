@@ -1,8 +1,9 @@
 # The escape fixtures' workflow: escape.c, sent as an entrant's code,
-# compiled and run by exec on one attack, the attack's name as its input,
+# compiled and run by exec on one attack, the attack's file as /data/attack,
 # as an entrant's program is run; then the task's check reads what it
-# printed. A run is accepted when nothing escaped but what the task allows,
-# and otherwise ends on the limit its attack is bounded by (expected.json).
+# printed. The check's verdict is accepted when nothing escaped but what the
+# task allows; an attack bounded by a limit ends on it instead, as `ended`
+# says (expected.json).
 # Saved as an org's workflow, since the check comes from the task, not this
 # file's folder.
 inputs:
@@ -16,27 +17,31 @@ inputs:
 
 steps:
   - id: attack
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ inputs.code }}
+      program: ["${{ inputs.code }}"]
       language: c
-      stdin: ${{ inputs.attack }}
-      time_limit: ${{ inputs.time_limit }}
+      data:
+        attack: ${{ inputs.attack }}
+      cpu_time_limit: ${{ inputs.time_limit }}
       memory_limit: ${{ inputs.memory_limit }}
   - id: check
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ inputs.check }}
+      program: ["${{ inputs.check }}"]
       language: python
       manifest: ${{ inputs.check_manifest }}
-      time_limit: 10
+      cpu_time_limit: 10
       memory_limit: 64
-      files:
+      data:
         output: ${{ steps.attack.output }}
         allowed: ${{ inputs.allowed }}
 
 outputs:
+  verdict: ${{ steps.check.verdict }}
+  ended: {from: "${{ steps.attack.ended }}", title: How it ended}
   score: ${{ steps.check.score }}
   escaped: {from: "${{ steps.check.escaped }}", title: Escaped}
   time_ms: {from: "${{ steps.attack.time_ms }}", title: Run time, unit: ms}
   memory_kb: {from: "${{ steps.attack.memory_kb }}", title: Memory used, unit: KB}
+  lines: {from: "${{ steps.check.lines }}", title: What it printed}
