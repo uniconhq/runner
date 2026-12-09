@@ -15,9 +15,9 @@
   "$ref": "#/$defs/result_v6",
   "$defs": {
     "step_id": {
-      "description": "A step's name: a written id, or a path of them joined by /.",
+      "description": "A step's name: a written id, or a path of them joined by /, and a linked group's ids joined by +.",
       "type": "string",
-      "pattern": "^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$"
+      "pattern": "^[a-z0-9][a-z0-9_+-]*(/[a-z0-9][a-z0-9_+-]*)*$"
     },
     "value_numbers": {
       "type": "object",
